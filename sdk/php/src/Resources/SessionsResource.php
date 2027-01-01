@@ -27,7 +27,7 @@ class SessionsResource
      */
     public function list(array $query = []): array
     {
-        return $this->http->request('GET', '/api/sessions', $query) ?? [];
+        return $this->http->requestNullableArray('GET', '/api/sessions', $query) ?? [];
     }
 
     /**
@@ -37,21 +37,27 @@ class SessionsResource
      */
     public function getConfig(string $id): array
     {
-        return $this->http->request('GET', "/api/sessions/{$this->http->encodeSegment($id)}/config");
+        return $this->http->requestArray('GET', "/api/sessions/{$this->http->encodeSegment($id)}/config");
     }
 
     /**
-     * Update a session's configuration, in any state, without a restart, re-link or QR scan (all three
-     * fields were fixed at creation before this route existed). `autoRejectCalls` applies immediately;
-     * `maxReconnectAttempts` and `reconnectBaseDelay` apply on the next start.
+     * Update a session's configuration, in any state, without a restart, re-link or QR scan.
+     * `autoRejectCalls`, `linkPreview`, `quietHours`, `minGapMs` and `maxPerHour` apply immediately;
+     * `maxReconnectAttempts` and `reconnectBaseDelay` apply on the next start. `quietHours` is
+     * `['start' => 22, 'end' => 7, 'timeZone' => 'Asia/Riyadh']` (timeZone optional), `false` to opt out of
+     * SEND_QUIET_HOURS, or `null` to follow it again. `minGapMs` is the minimum gap between two sends of this
+     * session, in whole milliseconds up to 3600000 (a send that comes sooner is refused with 429
+     * SEND_PACING_LIMITED), `0` to opt out of SEND_PACING_MIN_GAP_MS, or `null` to follow it again. `maxPerHour`
+     * is the most sends of this session in any 60 minutes, up to 10000 (one more is refused the same way), `0` to
+     * opt out of SEND_PACING_MAX_PER_HOUR, or `null` to follow it again.
      *
-     * @param array<string,mixed> $body autoRejectCalls, maxReconnectAttempts, reconnectBaseDelay
+     * @param array<string,mixed> $body autoRejectCalls, maxReconnectAttempts, reconnectBaseDelay, linkPreview, quietHours, minGapMs, maxPerHour
      *
      * @return array<string,mixed>
      */
     public function updateConfig(string $id, array $body): array
     {
-        return $this->http->request('PATCH', "/api/sessions/{$this->http->encodeSegment($id)}/config", [], $body);
+        return $this->http->requestArray('PATCH', "/api/sessions/{$this->http->encodeSegment($id)}/config", [], $body);
     }
 
     /**
@@ -61,7 +67,7 @@ class SessionsResource
      */
     public function getProxy(string $id): array
     {
-        return $this->http->request('GET', "/api/sessions/{$this->http->encodeSegment($id)}/proxy");
+        return $this->http->requestArray('GET', "/api/sessions/{$this->http->encodeSegment($id)}/proxy");
     }
 
     /**
@@ -73,13 +79,13 @@ class SessionsResource
      */
     public function updateProxy(string $id, array $body): array
     {
-        return $this->http->request('PATCH', "/api/sessions/{$this->http->encodeSegment($id)}/proxy", [], $body);
+        return $this->http->requestArray('PATCH', "/api/sessions/{$this->http->encodeSegment($id)}/proxy", [], $body);
     }
 
     /** @return array<string,mixed> */
     public function get(string $id): array
     {
-        return $this->http->request('GET', "/api/sessions/{$this->http->encodeSegment($id)}");
+        return $this->http->requestArray('GET', "/api/sessions/{$this->http->encodeSegment($id)}");
     }
 
     /**
@@ -94,18 +100,29 @@ class SessionsResource
         if (isset($body['config']) && is_array($body['config'])) {
             $body = array_merge($body, ['config' => (object) $body['config']]);
         }
-        return $this->http->request('POST', '/api/sessions', [], $body);
+        return $this->http->requestArray('POST', '/api/sessions', [], $body);
     }
 
+    /**
+     * Delete a session. Throws on HTTP 503, deleting nothing, while the node that holds the
+     * session's stored credentials cannot be reached; retry later, or start the session with
+     * `$relink = true`, then delete it.
+     */
     public function delete(string $id): void
     {
         $this->http->request('DELETE', "/api/sessions/{$this->http->encodeSegment($id)}");
     }
 
-    /** @return array<string,mixed> */
-    public function start(string $id): array
+    /**
+     * Start a session and initialize the WhatsApp connection.
+     *
+     * @param bool|null $relink Pass true to start fresh QR pairing on this node when stored credentials
+     *                          belong to another node and are unavailable locally.
+     * @return array<string,mixed>
+     */
+    public function start(string $id, ?bool $relink = null): array
     {
-        return $this->http->request('POST', "/api/sessions/{$this->http->encodeSegment($id)}/start");
+        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($id)}/start", ['relink' => $relink]);
     }
 
     /**
@@ -120,7 +137,7 @@ class SessionsResource
      */
     public function stop(string $id): array
     {
-        return $this->http->request('POST', "/api/sessions/{$this->http->encodeSegment($id)}/stop");
+        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($id)}/stop");
     }
 
     /**
@@ -141,7 +158,7 @@ class SessionsResource
      */
     public function logout(string $id): array
     {
-        return $this->http->request('POST', "/api/sessions/{$this->http->encodeSegment($id)}/logout");
+        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($id)}/logout");
     }
 
     /**
@@ -155,13 +172,13 @@ class SessionsResource
      */
     public function forceKill(string $id): array
     {
-        return $this->http->request('POST', "/api/sessions/{$this->http->encodeSegment($id)}/force-kill");
+        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($id)}/force-kill");
     }
 
     /** @return array<string,mixed> */
     public function getQrCode(string $id): array
     {
-        return $this->http->request('GET', "/api/sessions/{$this->http->encodeSegment($id)}/qr");
+        return $this->http->requestArray('GET', "/api/sessions/{$this->http->encodeSegment($id)}/qr");
     }
 
     /**
@@ -173,13 +190,13 @@ class SessionsResource
      */
     public function requestPairingCode(string $id, array $body): array
     {
-        return $this->http->request('POST', "/api/sessions/{$this->http->encodeSegment($id)}/pairing-code", [], $body);
+        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($id)}/pairing-code", [], $body);
     }
 
     /** @return array<string,mixed> */
     public function stats(): array
     {
-        return $this->http->request('GET', '/api/sessions/stats/overview');
+        return $this->http->requestArray('GET', '/api/sessions/stats/overview');
     }
 
     /**
@@ -194,7 +211,7 @@ class SessionsResource
      */
     public function setOnlinePresence(string $id, array $body): array
     {
-        return $this->http->request('PUT', "/api/sessions/{$this->http->encodeSegment($id)}/presence", [], $body);
+        return $this->http->requestArray('PUT', "/api/sessions/{$this->http->encodeSegment($id)}/presence", [], $body);
     }
 
 }

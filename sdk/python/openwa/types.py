@@ -25,6 +25,58 @@ else:
     from typing_extensions import NotRequired
 
 Jid = str
+# BEGIN GENERATED: ApiKeyCapability
+ApiKeyCapability = Literal[
+    "apikeys:manage",
+    "audit:read",
+    "automation:read",
+    "automation:write",
+    "calls:manage",
+    "catalog:read",
+    "catalog:send",
+    "channels:read",
+    "channels:write",
+    "chats:manage",
+    "chats:read",
+    "contacts:read",
+    "contacts:write",
+    "events:read",
+    "groups:invite",
+    "groups:manage",
+    "groups:read",
+    "infra:read",
+    "infra:write",
+    "integrations:manage",
+    "labels:read",
+    "labels:write",
+    "media:convert",
+    "messages:delete",
+    "messages:edit",
+    "messages:moderate",
+    "messages:read",
+    "messages:send",
+    "plugins:read",
+    "plugins:write",
+    "profile:write",
+    "search:read",
+    "sessions:config",
+    "sessions:create",
+    "sessions:lifecycle",
+    "sessions:pair",
+    "sessions:proxy",
+    "sessions:read",
+    "settings:read",
+    "stats:read",
+    "status:delete",
+    "status:read",
+    "status:send",
+    "templates:read",
+    "templates:write",
+    "webhooks:read",
+    "webhooks:write",
+]
+# END GENERATED: ApiKeyCapability
+# BEGIN GENERATED: SessionStatus
 SessionStatus = Literal[
     "created",
     "initializing",
@@ -35,18 +87,26 @@ SessionStatus = Literal[
     "action_required",
     "failed",
 ]
+# END GENERATED: SessionStatus
 ChatState = Literal["typing", "recording", "paused"]
 MessageDirection = Literal["incoming", "outgoing"]
 DeliveryStatus = Literal["pending", "sent", "delivered", "read", "failed"]
 # The three windows WhatsApp accepts for a pinned message: 24 hours, 7 days, 30 days.
+# BEGIN GENERATED: PinDurationSeconds
 PinDurationSeconds = Literal[86400, 604800, 2592000]
+# END GENERATED: PinDurationSeconds
 # WhatsApp status font family: 0 (default), 1, 2, 6 (bold), 7, 8, 9, 10. whatsapp-web.js honors only
 # 0 to 7 and posts 8, 9 and 10 in the default font.
+# BEGIN GENERATED: StatusFont
 StatusFont = Literal[0, 1, 2, 6, 7, 8, 9, 10]
+# END GENERATED: StatusFont
 BulkMessageType = Literal["text", "image", "video", "audio", "document"]
 BatchMessageStatus = Literal["pending", "sent", "failed", "cancelled"]
 BatchLifecycleStatus = Literal["pending", "processing", "completed", "failed", "cancelled"]
+# BEGIN GENERATED: ChatKind
 ChatKind = Literal["individual", "group", "channel", "status", "broadcast", "unknown"]
+# END GENERATED: ChatKind
+# BEGIN GENERATED: MessageType
 MessageType = Literal[
     "text",
     "image",
@@ -65,24 +125,71 @@ MessageType = Literal[
     "masked",
     "unknown",
 ]
+# END GENERATED: MessageType
+# BEGIN GENERATED: WebhookEvent
 WebhookEvent = Literal[
-    "message.received", "message.sent", "message.ack", "message.receipt", "message.failed", "message.revoked",
-    "message.reaction", "message.edited", "session.status", "session.qr", "session.authenticated",
-    "session.disconnected", "session.reconnect_loop", "session.restriction", "presence.update",
-    "event.response", "poll.vote", "group.join", "group.leave", "group.update", "group.join_request",
-    "call.received", "status.received",
-    "call.accepted", "call.rejected", "call.missed",
+    "message.received",
+    "message.sent",
+    "message.ack",
+    "message.receipt",
+    "message.failed",
+    "message.revoked",
+    "message.reaction",
+    "message.edited",
+    "status.received",
+    "session.status",
+    "session.qr",
+    "session.authenticated",
+    "session.disconnected",
+    "session.reconnect_loop",
+    "session.restriction",
+    "presence.update",
+    "event.response",
+    "poll.vote",
+    "chat.update",
+    "group.join",
+    "group.leave",
+    "group.update",
+    "group.join_request",
+    "call.received",
+    "call.accepted",
+    "call.rejected",
+    "call.missed",
     "*",
 ]
+# END GENERATED: WebhookEvent
 # The events a delivery can carry: WebhookEvent without the "*" subscription wildcard.
+# BEGIN GENERATED: WebhookDeliveryEvent
 WebhookDeliveryEvent = Literal[
-    "message.received", "message.sent", "message.ack", "message.receipt", "message.failed", "message.revoked",
-    "message.reaction", "message.edited", "session.status", "session.qr", "session.authenticated",
-    "session.disconnected", "session.reconnect_loop", "session.restriction", "presence.update",
-    "event.response", "poll.vote", "group.join", "group.leave", "group.update", "group.join_request",
-    "call.received", "status.received",
-    "call.accepted", "call.rejected", "call.missed",
+    "message.received",
+    "message.sent",
+    "message.ack",
+    "message.receipt",
+    "message.failed",
+    "message.revoked",
+    "message.reaction",
+    "message.edited",
+    "status.received",
+    "session.status",
+    "session.qr",
+    "session.authenticated",
+    "session.disconnected",
+    "session.reconnect_loop",
+    "session.restriction",
+    "presence.update",
+    "event.response",
+    "poll.vote",
+    "chat.update",
+    "group.join",
+    "group.leave",
+    "group.update",
+    "group.join_request",
+    "call.received",
+    "call.accepted",
+    "call.rejected",
+    "call.missed",
 ]
+# END GENERATED: WebhookDeliveryEvent
 
 
 class SetOwnPresenceRequest(TypedDict):
@@ -106,7 +213,7 @@ class CreateCallLinkRequest(TypedDict):
     """
 
     type: CallLinkType
-    startTime: float
+    startTime: int
 
 
 class CallLinkResponse(TypedDict):
@@ -133,9 +240,7 @@ class SuccessResult(TypedDict, total=False):
 class ParticipantResult(TypedDict):
     """One entry per requested participant, in the order they were requested.
 
-    ``success`` is true only when the engine confirmed the change for this participant. Engines that
-    confirm the batch rather than each member report one success entry per requested id, so a true
-    here does not always mean the engine spoke about that participant individually.
+    ``success`` is true only when the engine confirmed the change for this participant.
     """
 
     id: str
@@ -238,11 +343,13 @@ class AccountRestriction(TypedDict):
     """A restriction WhatsApp has in force on a session's account.
 
     'reachout_timelock' leaves the session connected and existing chats working -- only starting new
-    conversations is blocked -- whereas 'tos_block' and 'proxy_block' refuse the connection itself
-    and therefore cannot coexist with a 'ready' status.
+    conversations is blocked -- whereas 'tos_block', 'proxy_block' and 'passkey_required' stop a link
+    or the connection itself and therefore cannot coexist with a 'ready' status. 'passkey_required'
+    means WhatsApp asked for a passkey to finish linking a device, which the Baileys engine cannot
+    answer.
     """
 
-    kind: Literal["reachout_timelock", "tos_block", "proxy_block"]
+    kind: Literal["reachout_timelock", "tos_block", "proxy_block", "passkey_required"]
     # The engine's own token for the cause, verbatim (TOS_BLOCK, BIZ_QUALITY, ...).
     code: str
     # ISO timestamp when enforcement ends, when WhatsApp states one.
@@ -289,16 +396,38 @@ class UpdateSessionProxyRequest(TypedDict, total=False):
     proxyUrl: str | None
 
 
+class QuietHoursSetting(TypedDict):
+    """A quiet-hours window in whole local hours.
+
+    ``start`` is inclusive and ``end`` exclusive (0-23, not equal), wrapping midnight when ``start > end``;
+    ``timeZone`` is an IANA zone and defaults to ``SEND_QUIET_HOURS_TZ``, or UTC. Sends inside the window
+    are refused with ``429 SEND_PACING_LIMITED``.
+    """
+
+    start: int
+    end: int
+    timeZone: NotRequired[str]
+
+
 class SessionConfig(TypedDict):
     """A session's effective runtime configuration.
 
-    ``None`` on ``maxReconnectAttempts`` means unlimited -- not unset. ``autoRejectCalls`` works on
+    ``None`` on ``maxReconnectAttempts`` means unlimited -- not unset; ``None`` on ``linkPreview``
+    means the engine's own default. ``autoRejectCalls`` works on
     Baileys only: whatsapp-web.js stores the flag but cannot reject a call, so calls keep ringing there.
+    ``minGapMs`` is this session's own minimum gap between two sends, in milliseconds: 0 for none even when
+    ``SEND_PACING_MIN_GAP_MS`` sets one, ``None`` when it follows ``SEND_PACING_MIN_GAP_MS``.
+    ``maxPerHour`` is its own hourly cap, the most sends in any 60 minutes: 0 for none even when
+    ``SEND_PACING_MAX_PER_HOUR`` sets one, ``None`` when it follows ``SEND_PACING_MAX_PER_HOUR``.
     """
 
     autoRejectCalls: bool
     maxReconnectAttempts: int | None
     reconnectBaseDelay: int
+    linkPreview: bool | None
+    quietHours: QuietHoursSetting | Literal[False] | None
+    minGapMs: int | None
+    maxPerHour: int | None
 
 
 class UpdateSessionConfigRequest(TypedDict, total=False):
@@ -306,12 +435,22 @@ class UpdateSessionConfigRequest(TypedDict, total=False):
 
     Send ``None`` for ``maxReconnectAttempts`` to restore unlimited retries, which no in-range number
     can express. ``autoRejectCalls`` works on Baileys only: whatsapp-web.js stores the flag but cannot
-    reject a call, so calls keep ringing there.
+    reject a call, so calls keep ringing there. ``linkPreview`` is the preview of a send-text or
+    send-template that sets neither ``linkPreview`` nor ``customLinkPreview``; ``None`` restores the
+    engine's default. ``minGapMs`` is the minimum gap between two sends of this session, in whole
+    milliseconds up to 3600000: a send that comes sooner is refused with ``429 SEND_PACING_LIMITED``. 0 opts
+    out of ``SEND_PACING_MIN_GAP_MS``, ``None`` follows it again. ``maxPerHour`` is the most sends of this
+    session in any 60 minutes, up to 10000: one more is refused the same way. 0 opts out of
+    ``SEND_PACING_MAX_PER_HOUR``, ``None`` follows it again.
     """
 
     autoRejectCalls: bool | None
     maxReconnectAttempts: int | None
     reconnectBaseDelay: int | None
+    linkPreview: bool | None
+    quietHours: QuietHoursSetting | Literal[False] | None
+    minGapMs: int | None
+    maxPerHour: int | None
 
 
 class CreateSessionRequest(TypedDict):
@@ -348,7 +487,7 @@ class SessionStatsOverview(TypedDict):
     ready: int
     disconnected: int
     byStatus: dict[str, int]
-    memoryUsage: MemoryUsage
+    memoryUsage: NotRequired[MemoryUsage]
 
 
 # ── Message ───────────────────────────────────────────────────────
@@ -359,6 +498,28 @@ class MessageResponse(TypedDict):
     timestamp: int
 
 
+class AlbumItem(TypedDict):
+    # One photo of a SendAlbumRequest: url or base64 (which needs mimetype, an image type).
+    url: NotRequired[str]
+    base64: NotRequired[str]
+    mimetype: NotRequired[str]
+    filename: NotRequired[str]
+    caption: NotRequired[str]
+
+
+class SendAlbumRequest(TypedDict):
+    chatId: Jid
+    # 2 to 30 photos, sent in this order.
+    items: list[AlbumItem]
+
+
+class AlbumResponse(TypedDict):
+    # The album's id, which every photo of it carries as album.id.
+    albumId: str
+    # One per photo, in the order of the request.
+    messages: list[MessageResponse]
+
+
 class SendTextRequest(TypedDict):
     # chatId/text required; mentions optional.
     chatId: Jid
@@ -367,7 +528,8 @@ class SendTextRequest(TypedDict):
     mentions: NotRequired[list[str]]
     # Controls the URL preview. False suppresses it on both engines. Otherwise the engines differ:
     # whatsapp-web.js builds one in-page by default, while on Baileys a preview is OPT-IN -- it needs
-    # True, because generating one is a blocking outbound fetch per URL.
+    # True, because generating one is a blocking outbound fetch of the first URL in the text. Unset,
+    # the session's linkPreview config applies when one is set (OpenWA 0.30.3 or later).
     linkPreview: NotRequired[bool]
     # Attach a preview you supply yourself instead of one fetched from the URL. The page is not
     # fetched, so this works even for a URL the gateway cannot reach; only thumbnailUrl, when given,
@@ -629,6 +791,12 @@ ChatHistoryMessage = TypedDict(
         "kind": ChatKind,
         "isStatusBroadcast": NotRequired[bool],
         "ephemeralDuration": NotRequired[int],
+        "isForwarded": NotRequired[bool],
+        "forwardingScore": NotRequired[int],
+        # True when WhatsApp marks the message as written by a business's AI agent.
+        "isAiGenerated": NotRequired[bool],
+        # On a copy sent beside a photo or video (in HD, for instance): the id of the message it copies.
+        "hdCopyOf": NotRequired[str],
         "author": NotRequired[Jid],
         "mentionedIds": NotRequired[list[str]],
         "call": NotRequired[MessageCall],
@@ -684,6 +852,17 @@ class MessageReceiptsResponse(TypedDict):
     playedRemaining: NotRequired[int]
 
 
+class StoreMessageMediaResponse(TypedDict):
+    """The stored file of a message, as messages.store_media answers it."""
+
+    mimetype: str
+    # Left out for a file stored already when the storage does not tell its size.
+    sizeBytes: NotRequired[int]
+    filename: NotRequired[str]
+    # True when the file was fetched from WhatsApp now, False when it was stored already.
+    fetched: bool
+
+
 # ── Bulk ──────────────────────────────────────────────────────────
 
 
@@ -733,6 +912,12 @@ class BulkMessageResponse(TypedDict):
 class BatchError(TypedDict):
     code: str
     message: str
+    # With SEND_PACING_LIMITED: the rule that refused, and the seconds to wait from then on.
+    reason: NotRequired[str]
+    retryAfterSeconds: NotRequired[int]
+    # With SEND_FAILED: True when the message may have gone out all the same. Check the chat
+    # before sending to this recipient again.
+    outcomeUnknown: NotRequired[bool]
 
 
 class BatchMessageResult(TypedDict):
@@ -972,9 +1157,9 @@ class UpdateWebhookRequest(TypedDict, total=False):
     # optional. Every field here is a partial update.
     url: str
     events: list[WebhookEvent]
-    # Same 16-character minimum as the create request, with one exception: the empty string is the
-    # documented "clear the secret" value and is accepted.
-    secret: str
+    # Same 16-character minimum as the create request, with one exception: the empty string, or None
+    # (sent as null), is the documented "clear the secret" value and is accepted.
+    secret: str | None
     headers: dict[str, str]
     filters: WebhookFilters | None
     # Total delivery attempts per event including the first, 0 to 5 (0 and 1 both mean one attempt);
@@ -1072,9 +1257,14 @@ class WebhookRedriveResult(TypedDict):
     # Replays that failed again; their rows stay, with attempts raised by one.
     failed: int
     # Selected rows not replayed: a hook cancelled the replay, or the row or its webhook changed during the
-    # call. Rows of a removed, disabled or unsubscribed webhook are left out before the batch and not counted.
+    # call. Also a row whose message has a delete or an edit still waiting to be stored: left as it is and
+    # not counted in remaining. Rows of a removed, disabled or unsubscribed webhook are left out before the
+    # batch and not counted.
     skipped: int
     # Rows the redrive would still take after this call: replayable, in scope, with an active subscribed webhook.
+    # Not counting rows skipped because their message has a change still waiting to be stored; once it is
+    # stored, an announced revoke (`message.revoked`) leaves such a row with no event data, while a delete
+    # through the API or an edit may keep a changed copy (`replayable: true`).
     remaining: int
 
 
@@ -1083,12 +1273,17 @@ class WebhookRedriveResult(TypedDict):
 
 class ChatSummary(TypedDict):
     id: Jid
+    # '' for a Baileys chat held under a privacy id that has no name of its own: title it by `phone`, when present.
     name: str
+    # Baileys only; whatsapp-web.js sends none. Phone digits of a privacy-id chat, when the session can map it.
+    phone: NotRequired[str]
     isGroup: bool
     unreadCount: int
     # Server returns a plain preview string, not a message object.
     lastMessage: NotRequired[str]
     lastMessageType: NotRequired[MessageType]
+    # Whether this account sent the last message, on any of its devices. Absent means unknown, not False.
+    lastMessageFromMe: NotRequired[bool]
     timestamp: int
     kind: ChatKind
     archived: bool
@@ -1241,7 +1436,7 @@ class ClickButtonRequest(TypedDict):
 
 
 class StarMessageRequest(TypedDict):
-    """Star or unstar a message. Best-effort on whatsapp-web.js."""
+    """Star or unstar a message. whatsapp-web.js answers 403 for one it will not star."""
 
     chatId: str
     messageId: str
@@ -1342,6 +1537,7 @@ class AuthValidateResponse(_AuthValidateRequired, total=False):
     role: Literal["admin", "operator", "viewer"]
     engineType: str
     scoped: bool
+    deniedPermissions: list[ApiKeyCapability]
 
 
 # ── Template ──────────────────────────────────────────────────────

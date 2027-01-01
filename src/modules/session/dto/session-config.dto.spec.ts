@@ -18,15 +18,20 @@ describe('UpdateSessionConfigDto', () => {
   });
 
   describe('null clears a key', () => {
-    it.each(['autoRejectCalls', 'maxReconnectAttempts', 'reconnectBaseDelay'])(
-      'accepts an explicit null for %s and preserves it as null',
-      key => {
-        expect(errorsFor({ [key]: null })).toHaveLength(0);
-        // The service distinguishes null (delete the key) from undefined (leave it alone), so the
-        // null must survive transformation as a real null rather than being coerced or dropped.
-        expect(parse({ [key]: null })[key as keyof UpdateSessionConfigDto]).toBeNull();
-      },
-    );
+    it.each([
+      'autoRejectCalls',
+      'maxReconnectAttempts',
+      'reconnectBaseDelay',
+      'linkPreview',
+      'quietHours',
+      'minGapMs',
+      'maxPerHour',
+    ])('accepts an explicit null for %s and preserves it as null', key => {
+      expect(errorsFor({ [key]: null })).toHaveLength(0);
+      // The service distinguishes null (delete the key) from undefined (leave it alone), so the
+      // null must survive transformation as a real null rather than being coerced or dropped.
+      expect(parse({ [key]: null })[key as keyof UpdateSessionConfigDto]).toBeNull();
+    });
   });
 
   describe('autoRejectCalls', () => {
@@ -49,6 +54,81 @@ describe('UpdateSessionConfigDto', () => {
 
     it.each(['yes', '1', 'off', ''])('rejects the ambiguous spelling %p rather than guessing', input => {
       expect(errorsFor({ autoRejectCalls: input }).length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('quietHours', () => {
+    it.each([[false], [{ start: 22, end: 7 }], [{ start: 9, end: 17, timeZone: 'Asia/Riyadh' }]])(
+      'accepts %p',
+      value => {
+        expect(errorsFor({ quietHours: value })).toHaveLength(0);
+        expect(parse({ quietHours: value }).quietHours).toEqual(value);
+      },
+    );
+
+    it.each([
+      [true],
+      ['false'],
+      ['22-7'],
+      [{ start: 22 }],
+      [{ start: 7, end: 7 }],
+      [{ start: 22, end: 24 }],
+      [{ start: 22, end: 7, timeZone: 'Nowhere/Land' }],
+      [{ start: 22, end: 7, extra: 1 }],
+    ])('rejects %p', value => {
+      expect(errorsFor({ quietHours: value }).length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('minGapMs', () => {
+    it.each([
+      [3000, 3000],
+      ['3000', 3000],
+      [3_600_000, 3_600_000],
+      [0, 0],
+      [false, 0],
+      ['false', 0],
+    ])('reads %p as %p', (input, expected) => {
+      expect(errorsFor({ minGapMs: input })).toHaveLength(0);
+      expect(parse({ minGapMs: input }).minGapMs).toBe(expected);
+    });
+
+    it.each([-1, 3_600_001, 1.5, 'soon', '', true])('rejects %p', value => {
+      expect(errorsFor({ minGapMs: value }).length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('maxPerHour', () => {
+    it.each([
+      [60, 60],
+      ['60', 60],
+      [10_000, 10_000],
+      [0, 0],
+      [false, 0],
+      ['false', 0],
+    ])('reads %p as %p', (input, expected) => {
+      expect(errorsFor({ maxPerHour: input })).toHaveLength(0);
+      expect(parse({ maxPerHour: input }).maxPerHour).toBe(expected);
+    });
+
+    it.each([-1, 10_001, 1.5, 'many', '', true])('rejects %p', value => {
+      expect(errorsFor({ maxPerHour: value }).length).toBeGreaterThan(0);
+    });
+  });
+
+  describe('linkPreview', () => {
+    it.each([
+      [false, false],
+      ['false', false],
+      ['true', true],
+      [null, null],
+    ])('reads %p as %p', (input, expected) => {
+      expect(errorsFor({ linkPreview: input })).toHaveLength(0);
+      expect(parse({ linkPreview: input }).linkPreview).toBe(expected);
+    });
+
+    it.each(['yes', '0', ''])('rejects the ambiguous spelling %p', input => {
+      expect(errorsFor({ linkPreview: input }).length).toBeGreaterThan(0);
     });
   });
 

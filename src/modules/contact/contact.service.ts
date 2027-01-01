@@ -5,7 +5,20 @@ import { Contact, IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engin
 import { paginate, ListOptions } from '../../common/utils/paginate';
 import { ListingMemo } from '../../common/utils/listing-memo';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
-import { isIndividualWid, parseWaId, toNeutralJid } from '../../engine/identity/wa-id';
+import {
+  canBePhoneNumber,
+  isIndividualWid,
+  parseWaId,
+  phoneDigits,
+  toNeutralJid,
+  whatsappWebBuildsWid,
+} from '../../engine/identity/wa-id';
+
+/**
+ * WhatsApp's own announcement account. WhatsApp Web never asks the server for its picture, and a lookup that is sent
+ * gets no answer at all.
+ */
+const WHATSAPP_ACCOUNT = '0@c.us';
 
 /**
  * Owns engine access for contact operations so the "session not started" guard and
@@ -42,7 +55,8 @@ export class ContactService {
   }
 
   async getContactById(sessionId: string, contactId: string) {
-    const contact = await this.getEngine(sessionId).getContactById(contactId);
+    // As the write routes read it: whatsapp-web.js refuses an id that repeats the `.0` agent suffix.
+    const contact = await this.getEngine(sessionId).getContactById(this.toAddressableId(contactId));
     if (!contact) {
       throw new NotFoundException(`Contact ${contactId} not found`);
     }
@@ -54,8 +68,19 @@ export class ContactService {
     return this.getEngine(sessionId).getBlockedContacts();
   }
 
+  /**
+   * Whether a phone number is registered, and the id WhatsApp holds for it. The engines are asked about the DIGITS of
+   * `number`: whatsapp-web.js appends `@c.us` unless the value already ends with it, so a typed `+62 812-3456-7890` or
+   * an `@s.whatsapp.net` id reached its page as a malformed wid, and Baileys put the typed characters in its contact
+   * query. An id of another dialect is refused, as the LID lookup does, and so is a value with no digits at all.
+   */
   getNumberId(sessionId: string, number: string) {
-    return this.getEngine(sessionId).getNumberId(number);
+    this.assertPhoneNumber(number);
+    const digits = phoneDigits(number);
+    if (!digits) {
+      throw new BadRequestException(`${number} names no phone number; pass one such as 628123456789`);
+    }
+    return this.getEngine(sessionId).getNumberId(digits);
   }
 
   /**
@@ -82,24 +107,51 @@ export class ContactService {
 
   /**
    * Unlike {@link resolveContactPhone}, a failed lookup is not swallowed: a null here would claim "no lid".
-   *
-   * The input is a PHONE NUMBER, typed any way (`+62 812-7000-8896`) or as a phone id (`628…@c.us`). An id of another
-   * dialect only looks like one: the digits of a privacy id or a group id are no phone number, and the engines keep
-   * nothing but digits, so the lookup would spend a query on a stranger's number and answer null, or that stranger's
-   * LID. It is refused before an engine is asked.
+   * The engines keep nothing but the digits of `number`.
    */
   getContactLid(sessionId: string, number: string) {
+    this.assertPhoneNumber(number);
+    return this.getEngine(sessionId).getContactLid(number);
+  }
+
+  /**
+   * The input of the number check and the LID lookup is a PHONE NUMBER, typed any way (`+62 812-3456-7890`) or as a
+   * phone id (`628…@c.us`). An id of another dialect only looks like one: the digits of a privacy id or a group id
+   * are no phone number, and the engines keep nothing but digits, so a lookup would spend a query on a stranger's
+   * number and answer for it. It is refused before an engine is asked.
+   */
+  private assertPhoneNumber(number: string): void {
     if (number.includes('@') && parseWaId(number).kind !== 'user') {
       throw new BadRequestException(
         `${number} does not name a phone number; pass a phone number or a phone-based contact id such as 628123456789@c.us` +
           (parseWaId(number).kind === 'lid' ? ', or resolve a privacy id with GET contacts/{contactId}/phone' : ''),
       );
     }
-    return this.getEngine(sessionId).getContactLid(number);
   }
 
   getProfilePicture(sessionId: string, contactId: string) {
-    return this.getEngine(sessionId).getProfilePicture(contactId);
+    return this.pictureOf(this.getEngine(sessionId), contactId);
+  }
+
+  /**
+   * The picture of `contactId`, without a lookup for two kinds of id: WhatsApp's own account, which is none, and an id
+   * WhatsApp Web's id rule refuses, which is malformed and is the caller's 400 on either engine. WhatsApp left the
+   * lookup for such an id unanswered in all but one of the shapes tried on Baileys (a number with a leading 0 or a `+`,
+   * too few digits, `0@lid`, `0@g.us`, an unknown host), and the request waited out its 30 seconds; it answered none
+   * for a privacy id of 16 digits. The rule is one of form: WhatsApp left a lookup for an id it accepts unanswered as
+   * well (`12345@c.us`, `1@lid`), and that one still ends at the engine's deadline. The refusal is a rejection, never a
+   * throw, so a batch lookup answers that id alone as none.
+   */
+  private pictureOf(engine: IWhatsAppEngine, contactId: string): Promise<string | null> {
+    const id = this.toAddressableId(contactId);
+    if (id === WHATSAPP_ACCOUNT) return Promise.resolve(null);
+    const written = id.toLowerCase();
+    if (whatsappWebBuildsWid(written)) return engine.getProfilePicture(id);
+    const hint =
+      written.endsWith('@c.us') || !written.includes('@')
+        ? ': a phone id is the number with its country code in digits, as in 628123456789@c.us'
+        : '';
+    return Promise.reject(new BadRequestException(`${id} is not an id WhatsApp accepts${hint}`));
   }
 
   /** Upper bound for one batch call — keeps a huge `ids` list from pinning the engine for minutes. */
@@ -138,7 +190,7 @@ export class ContactService {
               timedOut = true;
               resolve([id, null] as const);
             }, ContactService.PROFILE_PICTURE_LOOKUP_TIMEOUT_MS);
-            engine.getProfilePicture(id).then(
+            this.pictureOf(engine, id).then(
               url => {
                 clearTimeout(timer);
                 resolve([id, url] as const);
@@ -193,7 +245,7 @@ export class ContactService {
   private assertBlockable(contactId: string): void {
     if (isIndividualWid(contactId) || this.isBareNumber(contactId)) return;
     throw new BadRequestException(
-      `Contact ${contactId} does not name an individual; block and unblock act on a person, so pass a phone-based or privacy (@lid) contact id instead`,
+      `Contact ${contactId} does not name an individual; block and unblock act on a person, so pass a phone number with its country code or a privacy (@lid) contact id instead`,
     );
   }
 
@@ -224,13 +276,13 @@ export class ContactService {
       );
     }
     throw new BadRequestException(
-      `Contact ${contactId} does not name a person; the addressbook is keyed by phone number, so pass a phone-based contact id instead`,
+      `Contact ${contactId} does not name a person; the addressbook is keyed by phone number, so pass one with its country code instead`,
     );
   }
 
   /** A digits-only id, e.g. `628123456789` — accepted for convenience and qualified below. */
   private isBareNumber(contactId: string): boolean {
-    return parseWaId(contactId).kind === 'unknown' && /^\d{5,}$/.test(contactId.trim());
+    return parseWaId(contactId).kind === 'unknown' && canBePhoneNumber(contactId.trim());
   }
 
   /**

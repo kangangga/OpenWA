@@ -16,6 +16,7 @@ import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsMediaUrl } from '../../../common/media/media-url';
 import { stripBase64DataUri } from '../../message/media-cap.util';
 import { ToStrictArray, ToStrictString } from '../../../common/utils/strict-boolean';
+import { STATUS_RECIPIENT_PATTERN } from './send-text-status.dto';
 
 class StatusMediaInput {
   @ApiPropertyOptional({
@@ -70,8 +71,8 @@ export class SendImageStatusDto {
   @ApiPropertyOptional({
     description:
       'Recipient JIDs (0–256), @c.us or @lid. Required on the Baileys engine (it posts to exactly this ' +
-      "allow-list); ignored by whatsapp-web.js, which broadcasts to the account's status-privacy " +
-      'audience — omit it there.',
+      "allow-list). Leave it out on whatsapp-web.js, which can only post to the account's status-privacy " +
+      'audience and refuses a list with a 501.',
     type: String,
     isArray: true,
     example: ['628123456789@c.us'],
@@ -82,7 +83,7 @@ export class SendImageStatusDto {
   @IsArray()
   @ArrayMaxSize(256)
   @IsString({ each: true })
-  @Matches(/^\d+@(c\.us|lid)$/, { each: true, message: 'Invalid recipient JID' })
+  @Matches(STATUS_RECIPIENT_PATTERN, { each: true, message: 'Invalid recipient JID' })
   recipients?: string[];
 }
 
@@ -104,8 +105,8 @@ export class SendVideoStatusDto {
   @ApiPropertyOptional({
     description:
       'Recipient JIDs (0–256), @c.us or @lid. Required on the Baileys engine (it posts to exactly this ' +
-      "allow-list); ignored by whatsapp-web.js, which broadcasts to the account's status-privacy " +
-      'audience — omit it there.',
+      "allow-list). Leave it out on whatsapp-web.js, which can only post to the account's status-privacy " +
+      'audience and refuses a list with a 501.',
     type: String,
     isArray: true,
     example: ['628123456789@c.us'],
@@ -116,7 +117,7 @@ export class SendVideoStatusDto {
   @IsArray()
   @ArrayMaxSize(256)
   @IsString({ each: true })
-  @Matches(/^\d+@(c\.us|lid)$/, { each: true, message: 'Invalid recipient JID' })
+  @Matches(STATUS_RECIPIENT_PATTERN, { each: true, message: 'Invalid recipient JID' })
   recipients?: string[];
 }
 
@@ -152,8 +153,8 @@ export class SendVoiceStatusDto {
   @ApiPropertyOptional({
     description:
       'Recipient JIDs (0–256), @c.us or @lid. Required on the Baileys engine (it posts to exactly this ' +
-      "allow-list); ignored by whatsapp-web.js, which broadcasts to the account's status-privacy " +
-      'audience — omit it there.',
+      "allow-list). Leave it out on whatsapp-web.js, which can only post to the account's status-privacy " +
+      'audience and refuses a list with a 501.',
     type: String,
     isArray: true,
     example: ['628123456789@c.us'],
@@ -164,6 +165,6 @@ export class SendVoiceStatusDto {
   @IsArray()
   @ArrayMaxSize(256)
   @IsString({ each: true })
-  @Matches(/^\d+@(c\.us|lid)$/, { each: true, message: 'Invalid recipient JID' })
+  @Matches(STATUS_RECIPIENT_PATTERN, { each: true, message: 'Invalid recipient JID' })
   recipients?: string[];
 }

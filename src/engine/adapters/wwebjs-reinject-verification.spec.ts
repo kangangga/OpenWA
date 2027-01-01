@@ -3,7 +3,9 @@ import * as fs from 'fs';
 import { Client, WAState } from 'whatsapp-web.js';
 import { WhatsAppWebJsAdapter } from './whatsapp-web-js.adapter';
 import { NAVIGATION_EPISODE_CAP_MS, NAVIGATION_REINJECT_GRACE_MS, WwebjsLifecycle } from './wwebjs-lifecycle';
+import { type WwebjsEngineHost, navigationsSeen, throwIfNavigatedSince } from './wwebjs-host';
 import { EngineStatus } from '../interfaces/whatsapp-engine.interface';
+import { EnginePageReloadingError } from '../../common/errors/engine-page-reloading.error';
 
 /**
  * WhatsApp Web's socket answers CONNECTED again after a page reload whether or not whatsapp-web.js managed to
@@ -37,7 +39,17 @@ describe('liveness of a ready page after a reload', () => {
     lifecycle.attachPuppeteerLifecycleListeners();
     return { adapter, client };
   };
+  // A page that has just reloaded holds none of the helpers yet, which is what the adapter's own read at the
+  // navigation finds; the reads a test scripts for the probe start after it.
   const reload = (client: FakeClient): void => {
+    client.pupPage.evaluate.mockImplementationOnce(() => Promise.resolve(false));
+    client.pupPage.emit('framenavigated', { url: () => 'https://web.whatsapp.com/' });
+  };
+  /** The adapter's own read of the page when a navigation lands, counted apart from the reads a probe makes. */
+  const AT_NAVIGATION = 1;
+  // A navigation inside the document: the page keeps its helpers, and the adapter's read finds them.
+  const navigateWithinDocument = (client: FakeClient): void => {
+    client.pupPage.evaluate.mockImplementationOnce(() => Promise.resolve(true));
     client.pupPage.emit('framenavigated', { url: () => 'https://web.whatsapp.com/' });
   };
   const later = (ms: number): void => {
@@ -110,7 +122,7 @@ describe('liveness of a ready page after a reload', () => {
     await expect(adapter.probeLiveness()).resolves.toBe(true);
 
     // Once by the 'ready' itself and once by the probe that started before that read answered; never after.
-    expect(client.pupPage.evaluate).toHaveBeenCalledTimes(2);
+    expect(client.pupPage.evaluate).toHaveBeenCalledTimes(AT_NAVIGATION + 2);
   });
 
   it('never answers dead inside the reload grace while the helpers are still missing', async () => {
@@ -180,7 +192,7 @@ describe('liveness of a ready page after a reload', () => {
 
     client.pupPage.evaluate.mockResolvedValue(false);
     await expect(adapter.probeLiveness()).resolves.toBe(false);
-    expect(client.pupPage.evaluate).toHaveBeenCalledTimes(2);
+    expect(client.pupPage.evaluate).toHaveBeenCalledTimes(AT_NAVIGATION + 2);
   });
 
   // A loaded renderer after a reload that did re-inject: getState() answers CONNECTED after 7 s and the helpers read
@@ -214,7 +226,7 @@ describe('liveness of a ready page after a reload', () => {
     const answers = await watchdogAnswers(adapter, 6);
 
     expect(answers).toEqual([true, true, true, true, false, false]);
-    expect(client.pupPage.evaluate).toHaveBeenCalledTimes(6);
+    expect(client.pupPage.evaluate).toHaveBeenCalledTimes(AT_NAVIGATION + 6);
   });
 
   // A page stuck reloading that never re-injects: each late no is about a page the next reload replaces, but the
@@ -315,7 +327,7 @@ describe('liveness of a ready page after a reload', () => {
     client.getState.mockRejectedValue(new Error('Execution context was destroyed.'));
     reload(client);
     await expect(adapter.probeLiveness()).resolves.toBe(true);
-    expect(client.pupPage.evaluate).toHaveBeenCalledTimes(1);
+    expect(client.pupPage.evaluate).toHaveBeenCalledTimes(2 * AT_NAVIGATION + 1);
   });
 
   /**
@@ -429,6 +441,263 @@ describe('liveness of a ready page after a reload', () => {
     await expect(adapter.probeLiveness()).resolves.toBe(true);
     expect(client.pupPage.evaluate).not.toHaveBeenCalled();
   });
+
+  /**
+   * The patched client keeps `eventsAttached` for the page now loaded: false from the start of a re-inject until its
+   * event listeners are attached. A reload whose re-inject loaded the helpers but did not attach them is not recovered:
+   * sends work on it, but inbound events never arrive, which nothing else would show.
+   */
+  describe('when the patched client reports the event bridge of the loaded page', () => {
+    const bridge = (client: FakeClient, attached: boolean | undefined): void => {
+      (client as FakeClient & { eventsAttached?: boolean }).eventsAttached = attached;
+    };
+
+    it('does not count a reload as recovered while its helpers exist but the bridge is not attached', async () => {
+      const { adapter, client } = wire();
+      bridge(client, false);
+      reload(client);
+      later(NAVIGATION_REINJECT_GRACE_MS + 1_000);
+
+      await expect(adapter.probeLiveness()).resolves.toBe(true);
+      later(NAVIGATION_EPISODE_CAP_MS - NAVIGATION_REINJECT_GRACE_MS - 2_000);
+      await expect(adapter.probeLiveness()).resolves.toBe(true);
+      later(1_000);
+      await expect(adapter.probeLiveness()).resolves.toBe(false);
+    });
+
+    it('keeps asking the page while the bridge is not attached, and stops once it is', async () => {
+      const { adapter, client } = wire();
+      bridge(client, false);
+      reload(client);
+
+      await adapter.probeLiveness();
+      await adapter.probeLiveness();
+      expect(client.pupPage.evaluate).toHaveBeenCalledTimes(AT_NAVIGATION + 2);
+
+      bridge(client, true);
+      await expect(adapter.probeLiveness()).resolves.toBe(true);
+      later(NAVIGATION_EPISODE_CAP_MS);
+      client.pupPage.evaluate.mockResolvedValue(false);
+      await expect(adapter.probeLiveness()).resolves.toBe(true);
+      expect(client.pupPage.evaluate).toHaveBeenCalledTimes(AT_NAVIGATION + 3);
+    });
+
+    it('closes the reload when the attach that was pending completes and the page re-emits ready', async () => {
+      const { adapter, client } = wire();
+      bridge(client, false);
+      reload(client);
+      await expect(adapter.probeLiveness()).resolves.toBe(true);
+
+      bridge(client, true);
+      client.emit('ready');
+      await jest.advanceTimersByTimeAsync(0);
+      later(NAVIGATION_EPISODE_CAP_MS);
+      client.pupPage.evaluate.mockClear();
+
+      await expect(adapter.probeLiveness()).resolves.toBe(true);
+      expect(client.pupPage.evaluate).not.toHaveBeenCalled();
+    });
+
+    it('does not let a ready from a pass that has not attached the bridge close the reload', async () => {
+      const { adapter, client } = wire();
+      bridge(client, false);
+      reload(client);
+      client.emit('ready');
+      await jest.advanceTimersByTimeAsync(0);
+
+      later(NAVIGATION_EPISODE_CAP_MS);
+      await expect(adapter.probeLiveness()).resolves.toBe(false);
+    });
+
+    it('does not take a ready it ignored as proof that the page it replaced re-injected', async () => {
+      const { adapter, client } = wire();
+      bridge(client, false);
+      reload(client);
+      later(7_000);
+      client.emit('ready');
+      await jest.advanceTimersByTimeAsync(0);
+      later(53_000);
+      reload(client);
+
+      // 180 s after the first reload, 120 s after the second: the episode began with the first.
+      later(NAVIGATION_EPISODE_CAP_MS - 60_000);
+      await expect(adapter.probeLiveness()).resolves.toBe(false);
+    });
+
+    it('warns about the ignored ready, as for the first page', () => {
+      const { adapter, client } = wire();
+      const warn = jest.spyOn((adapter as unknown as { logger: { warn: () => void } }).logger, 'warn');
+      bridge(client, false);
+      reload(client);
+      client.emit('ready');
+
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('premature ready'),
+        expect.objectContaining({ action: 'premature_ready_ignored' }),
+      );
+    });
+
+    // Late reads recycle only what in-budget reads recycle, and a page that never attaches is recycled on either.
+    it.each([
+      ['in budget', false],
+      ['late', true],
+    ])('recycles a page with helpers and no bridge on every watchdog probe, reads %s', async (_label, late) => {
+      const { adapter, client } = wire();
+      bridge(client, false);
+      client.getState.mockImplementation(() => delayed(WAState.CONNECTED, late ? 7_000 : 1_000));
+      client.pupPage.evaluate.mockImplementation(() => delayed(true, late ? 5_000 : 1_000));
+      reload(client);
+
+      const answers = await watchdogAnswers(adapter, 9);
+
+      expect(recycled(answers)).toBe(true);
+    });
+
+    it.each([
+      ['in budget', false],
+      ['late', true],
+    ])('keeps a page alive that has helpers and an attached bridge, reads %s', async (_label, late) => {
+      const { adapter, client } = wire();
+      bridge(client, true);
+      client.getState.mockImplementation(() => delayed(WAState.CONNECTED, late ? 7_000 : 1_000));
+      client.pupPage.evaluate.mockImplementation(() => delayed(true, late ? 5_000 : 1_000));
+      reload(client);
+
+      await expect(watchdogAnswers(adapter, 6)).resolves.toEqual([true, true, true, true, true, true]);
+    });
+
+    // A false marker is not a missing helper: the page can still send, so no operation is refused for it.
+    it('does not mark the page as lacking its helpers', async () => {
+      const { adapter, client } = wire();
+      bridge(client, false);
+      reload(client);
+      later(NAVIGATION_REINJECT_GRACE_MS + 1_000);
+
+      await adapter.probeLiveness();
+
+      const lifecycle = (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle;
+      expect(lifecycle.isPageWithoutHelpers()).toBe(false);
+    });
+  });
+
+  // Since 1.34.8 whatsapp-web.js re-injects only into a page that lost its helpers. After a navigation inside
+  // the document it runs nothing and emits no 'ready', so nothing closed the window this navigation opened.
+  describe('a navigation that leaves the page with its helpers', () => {
+    const lifecycleOf = (adapter: WhatsAppWebJsAdapter): WwebjsLifecycle =>
+      (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle;
+    const settle = (): Promise<void> => jest.advanceTimersByTimeAsync(0);
+    const CHAT = '6281200000001@c.us';
+
+    it('closes the window at once, where it stayed open for its grace', async () => {
+      const { adapter, client } = wire();
+      navigateWithinDocument(client);
+      expect(lifecycleOf(adapter).isInNavigationReinjectWindow()).toBe(true);
+
+      await settle();
+
+      expect(lifecycleOf(adapter).isInNavigationReinjectWindow()).toBe(false);
+      // Verified by that read, so a probe asks the page for nothing more.
+      await expect(adapter.probeLiveness()).resolves.toBe(true);
+      expect(client.pupPage.evaluate).toHaveBeenCalledTimes(AT_NAVIGATION);
+    });
+
+    it('counts as no reload once the page is found to have come through it', async () => {
+      const { adapter, client } = wire();
+      const host = { navigationCount: () => lifecycleOf(adapter).latestReload() } as WwebjsEngineHost;
+      const before = navigationsSeen(host);
+      navigateWithinDocument(client);
+      // Until the page has answered it may be one.
+      const unknown = navigationsSeen(host);
+      expect(() => throwIfNavigatedSince(host, before)).toThrow(EnginePageReloadingError);
+
+      await settle();
+      expect(() => throwIfNavigatedSince(host, before)).not.toThrow();
+      expect(() => throwIfNavigatedSince(host, unknown)).not.toThrow();
+
+      reload(client);
+      navigateWithinDocument(client);
+      await settle();
+      expect(() => throwIfNavigatedSince(host, unknown)).toThrow(EnginePageReloadingError);
+    });
+
+    it('leaves a chat history that is shorter than its limit the answer, which a reload does not', async () => {
+      const history = async (navigate: (client: FakeClient) => void): Promise<string[]> => {
+        const { adapter, client } = wire();
+        const message = { id: { _serialized: 'M1' }, from: CHAT, type: 'chat', body: 'hi', timestamp: 1, _data: {} };
+        const fetchMessages = async () => {
+          navigate(client);
+          await settle();
+          return [{ ...message, getContact: () => Promise.resolve(null) }];
+        };
+        Object.assign(client, {
+          getChatById: () => Promise.resolve({ id: { _serialized: CHAT }, fetchMessages }),
+        });
+        return (await adapter.getChatHistory(CHAT, 50)).map(({ id }) => id);
+      };
+
+      expect(await history(navigateWithinDocument)).toEqual(['M1']);
+      await expect(history(reload)).rejects.toBeInstanceOf(EnginePageReloadingError);
+    });
+
+    it('keeps the window for a page that reloaded and holds no helpers yet', async () => {
+      const { adapter, client } = wire();
+      reload(client);
+      await settle();
+
+      expect(lifecycleOf(adapter).isInNavigationReinjectWindow()).toBe(true);
+    });
+
+    it('keeps the window while the helpers are there but the event bridge is not attached', async () => {
+      const { adapter, client } = wire();
+      (client as FakeClient & { eventsAttached?: boolean }).eventsAttached = false;
+      navigateWithinDocument(client);
+      await settle();
+
+      expect(lifecycleOf(adapter).isInNavigationReinjectWindow()).toBe(true);
+    });
+
+    it('keeps the window when the page could not be read', async () => {
+      const { adapter, client } = wire();
+      client.pupPage.evaluate.mockImplementationOnce(() =>
+        Promise.reject(new Error('Execution context was destroyed.')),
+      );
+      client.pupPage.emit('framenavigated', { url: () => 'https://web.whatsapp.com/' });
+      await settle();
+
+      expect(lifecycleOf(adapter).isInNavigationReinjectWindow()).toBe(true);
+    });
+
+    it('does not let a read that a reload overtook close the window of that reload', async () => {
+      const { adapter, client } = wire();
+      // The first navigation kept the page whole, but its answer lands after the page has reloaded.
+      client.pupPage.evaluate.mockImplementationOnce(() => delayed(true, 2_000));
+      client.pupPage.emit('framenavigated', { url: () => 'https://web.whatsapp.com/' });
+      reload(client);
+
+      await jest.advanceTimersByTimeAsync(3_000);
+
+      expect(lifecycleOf(adapter).isInNavigationReinjectWindow()).toBe(true);
+    });
+  });
+
+  it('does not clear navigationReinjectWindow when a premature ready arrives before the event bridge attaches', async () => {
+    jest.useFakeTimers();
+    try {
+      jest.setSystemTime(1_786_000_000_000);
+      const { adapter, client } = wire();
+      reload(client);
+      (client as unknown as { eventsAttached?: boolean }).eventsAttached = false;
+      client.emit('ready');
+
+      expect((adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.isInNavigationReinjectWindow()).toBe(
+        true,
+      );
+      jest.setSystemTime(1_786_000_000_000 + NAVIGATION_REINJECT_GRACE_MS - 1_000);
+      await expect(adapter.probeLiveness()).resolves.toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 });
 
 describe('a re-inject that throws in a reloaded page', () => {
@@ -477,6 +746,170 @@ describe('a re-inject that throws in a reloaded page', () => {
   });
 
   type WrappedClient = Client & { inject: () => Promise<void> };
+
+  // The liveness watchdog probes only a linked session, so nothing else recycles a page that reloads at the QR.
+  it('ends a session that shows a QR, whose code no page refreshes any more', async () => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-reinject',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const onDisconnected = jest.fn();
+    let showQr: () => void = () => undefined;
+    const qrShown = new Promise<void>(resolve => (showQr = resolve));
+    await adapter.initialize({ onQRCode: () => showQr(), onDisconnected });
+    const client = (adapter as unknown as { client: WrappedClient }).client;
+    client.emit('qr', 'ref-of-the-first-page');
+    await qrShown;
+    expect(adapter.getStatus()).toBe(EngineStatus.QR_READY);
+
+    await client.inject();
+
+    expect(adapter.getQRCode()).toBeNull();
+    expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    expect(onDisconnected).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [EngineStatus.INITIALIZING, EngineStatus.DISCONNECTED, 1],
+    // These have their own way out: the reconcile deadline, the watchdog, and the operator.
+    [EngineStatus.AUTHENTICATING, EngineStatus.AUTHENTICATING, 0],
+    [EngineStatus.READY, EngineStatus.READY, 0],
+    [EngineStatus.ACTION_REQUIRED, EngineStatus.ACTION_REQUIRED, 0],
+  ])('takes a session that is %s to %s', async (from, to, disconnects) => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-reinject',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const onDisconnected = jest.fn();
+    await adapter.initialize({ onDisconnected });
+    (adapter as unknown as { status: EngineStatus }).status = from;
+
+    await (adapter as unknown as { client: WrappedClient }).client.inject();
+
+    expect(adapter.getStatus()).toBe(to);
+    expect(onDisconnected).toHaveBeenCalledTimes(disconnects);
+  });
+
+  // A second navigation rejects the evaluate it interrupts before the library starts the inject that takes over, so
+  // that failure alone does not tell a page nobody serves from one the next inject is about to bring back.
+  it.each([
+    ['keeps the session when the next inject takes over', true, EngineStatus.QR_READY, 0],
+    ['ends the session when no inject follows', false, EngineStatus.DISCONNECTED, 1],
+  ])('cut short by another navigation %s', async (_label, takenOver, to, disconnects) => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-reinject',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const onDisconnected = jest.fn();
+    await adapter.initialize({ onDisconnected });
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.QR_READY;
+    const client = (adapter as unknown as { client: WrappedClient }).client;
+    injectSpy.mockRejectedValueOnce(new Error('Execution context was destroyed, most likely because of a navigation.'));
+    jest.useFakeTimers();
+    try {
+      await client.inject();
+      // The next inject may start late on a loaded host, so the wait itself is what keeps the session here.
+      await jest.advanceTimersByTimeAsync(5_000);
+      expect(adapter.getStatus()).toBe(EngineStatus.QR_READY);
+      if (takenOver) {
+        injectSpy.mockResolvedValueOnce(undefined);
+        await client.inject();
+      }
+
+      await jest.advanceTimersByTimeAsync(5_000);
+
+      expect(adapter.getStatus()).toBe(to);
+      expect(onDisconnected).toHaveBeenCalledTimes(disconnects);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  // Before the link a navigation inside the document re-injects too, and the listeners of the last inject stay in it.
+  it.each([
+    ['keeps a session whose page navigated inside its document', { _wwjsListeners: [] }, EngineStatus.QR_READY, 0],
+    ['ends a session whose page was replaced', {}, EngineStatus.DISCONNECTED, 1],
+  ])('%s', async (_label, page, to, disconnects) => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-reinject',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const onDisconnected = jest.fn();
+    await adapter.initialize({ onDisconnected });
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.QR_READY;
+    const client = (adapter as unknown as { client: WrappedClient }).client;
+    (client as unknown as { pupPage: unknown }).pupPage = { evaluate: (fn: () => unknown) => Promise.resolve(fn()) };
+    const scope = globalThis as { window?: unknown };
+    scope.window = page;
+    try {
+      await client.inject();
+    } finally {
+      delete scope.window;
+    }
+
+    expect(adapter.getStatus()).toBe(to);
+    expect(onDisconnected).toHaveBeenCalledTimes(disconnects);
+  });
+
+  // The library asks a page for its helpers before it re-injects: from one that never answers no inject follows to fail.
+  it.each([
+    ['ends a session whose reloaded page never answers', false, EngineStatus.DISCONNECTED, 1],
+    ['keeps a session whose page navigated again before that answer ran out', true, EngineStatus.QR_READY, 0],
+  ])('%s', async (_label, navigatedAgain, to, disconnects) => {
+    let runOut: (error: Error) => void = () => undefined;
+    const evaluate = jest.fn().mockResolvedValue(false);
+    const pupPage = Object.assign(new EventEmitter(), { evaluate });
+    initSpy.mockImplementation(function (this: { pupPage: unknown }) {
+      this.pupPage = pupPage;
+      return Promise.resolve();
+    });
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-reinject',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const onDisconnected = jest.fn();
+    await adapter.initialize({ onDisconnected });
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.QR_READY;
+    const navigate = (): void => void pupPage.emit('framenavigated', { url: () => 'https://web.whatsapp.com/' });
+
+    evaluate.mockReturnValueOnce(new Promise((_resolve, reject) => (runOut = reject)));
+    navigate();
+    if (navigatedAgain) navigate();
+    runOut(
+      new Error("Runtime.callFunctionOn timed out. Increase the 'protocolTimeout' setting in launch/connect calls"),
+    );
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(injectSpy).not.toHaveBeenCalled();
+    expect(adapter.getStatus()).toBe(to);
+    expect(onDisconnected).toHaveBeenCalledTimes(disconnects);
+  });
+
+  // The page check has a deadline of its own, or a page that hangs would hold the session for puppeteer's 180 s.
+  it('does not wait for a page that never answers whether it still serves', async () => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-reinject',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    await adapter.initialize({});
+    (adapter as unknown as { status: EngineStatus }).status = EngineStatus.QR_READY;
+    const client = (adapter as unknown as { client: WrappedClient }).client;
+    (client as unknown as { pupPage: unknown }).pupPage = { evaluate: () => new Promise(() => undefined) };
+    jest.useFakeTimers();
+    try {
+      void client.inject();
+      await jest.advanceTimersByTimeAsync(10_000);
+      expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   // The library re-injects on every navigation, also on the ones a teardown brings: the in-page unlink of our own
   // logout navigates while the logout is still awaited, and an unlink WhatsApp reports navigates to the QR page. A
@@ -543,5 +976,146 @@ describe('a re-inject that throws in a reloaded page', () => {
       expect.anything(),
       expect.objectContaining({ action: 'page_reinject_failed' }),
     );
+  });
+});
+
+/**
+ * whatsapp-web.js 1.34.8 registers its framenavigated listener before the launch's own inject. A navigation that
+ * lands while that inject waits for the page to boot makes the listener start another, which aborts the first, and
+ * the aborted one resolves: initialize() resolves although the inject that took over is still running, unawaited.
+ */
+describe('a launch whose first inject a navigation handed over', () => {
+  type Launching = Client & { inject: () => Promise<void> };
+  let rmSpy: jest.SpyInstance;
+  let initSpy: jest.SpyInstance;
+  let injectSpy: jest.SpyInstance;
+  let savedWebVersion: string | undefined;
+  const unhandled = jest.fn();
+
+  beforeEach(() => {
+    savedWebVersion = process.env.WWEBJS_WEB_VERSION;
+    process.env.WWEBJS_WEB_VERSION = 'off';
+    rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
+    unhandled.mockClear();
+    process.on('unhandledRejection', unhandled);
+  });
+  afterEach(() => {
+    process.off('unhandledRejection', unhandled);
+    rmSpy.mockRestore();
+    initSpy.mockRestore();
+    injectSpy.mockRestore();
+    if (savedWebVersion === undefined) delete process.env.WWEBJS_WEB_VERSION;
+    else process.env.WWEBJS_WEB_VERSION = savedWebVersion;
+  });
+
+  /**
+   * A launch in which `injects` run one after another: the first is the one initialize() awaits, each later one is
+   * started by the listener with nothing awaiting it, as in the library.
+   */
+  const launchWith = (injects: Array<() => Promise<void>>): void => {
+    let call = 0;
+    injectSpy = jest
+      .spyOn(Client.prototype as unknown as { inject: () => Promise<void> }, 'inject')
+      .mockImplementation(() => injects[call++]());
+    initSpy = jest
+      .spyOn(Client.prototype as unknown as { initialize: () => Promise<void> }, 'initialize')
+      .mockImplementation(async function (this: Launching) {
+        const own = this.inject();
+        for (let later = 1; later < injects.length; later++) void this.inject();
+        await own;
+      });
+  };
+  const newAdapter = (): WhatsAppWebJsAdapter =>
+    new WhatsAppWebJsAdapter({ sessionId: 'sess-handover', sessionDataPath: './data/sessions', puppeteer: {} });
+  const aborted = (): Promise<void> => Promise.resolve();
+  // The library rejects with a bare string, which a mock can hand over where a literal Promise.reject may not.
+  const failing = (reason: string): (() => Promise<void>) => jest.fn<Promise<void>, []>().mockRejectedValue(reason);
+  const macrotask = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
+  it('fails the launch with what the inject that took over failed with, and leaves no unhandled rejection', async () => {
+    launchWith([aborted, failing('auth timeout')]);
+    const adapter = newAdapter();
+    const onError = jest.fn();
+
+    await expect(adapter.initialize({ onError })).rejects.toBe('auth timeout');
+
+    expect(adapter.getStatus()).toBe(EngineStatus.FAILED);
+    expect(onError).toHaveBeenCalledWith('auth timeout');
+    await macrotask();
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
+  it('does not count the launch as finished until the inject that took over has settled', async () => {
+    let finish: () => void = () => undefined;
+    launchWith([aborted, () => new Promise<void>(resolve => (finish = resolve))]);
+    const adapter = newAdapter();
+    let launched = false;
+    const launch = adapter.initialize({}).then(() => (launched = true));
+
+    // The sweeps that run before a launch take real time, so wait for the library's initialize() to have started
+    // both injects. It has resolved by then: its own inject was the aborted one.
+    for (let turn = 0; turn < 2000 && injectSpy.mock.calls.length < 2; turn++) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    expect(injectSpy).toHaveBeenCalledTimes(2);
+    for (let turn = 0; turn < 5; turn++) await macrotask();
+    expect(launched).toBe(false);
+
+    finish();
+    await launch;
+    expect(launched).toBe(true);
+  });
+
+  it('follows the newest inject when the page navigates again', async () => {
+    launchWith([aborted, aborted, failing('auth timeout')]);
+    const adapter = newAdapter();
+
+    await expect(adapter.initialize({})).rejects.toBe('auth timeout');
+    expect(injectSpy).toHaveBeenCalledTimes(3);
+    await macrotask();
+    expect(unhandled).not.toHaveBeenCalled();
+  });
+
+  it('logs a re-inject that fails once the launch is over, as before', async () => {
+    launchWith([aborted, aborted, failing('ready timeout')]);
+    initSpy.mockImplementation(async function (this: Launching) {
+      const own = this.inject();
+      void this.inject();
+      await own;
+    });
+    const adapter = newAdapter();
+    const warn = jest.spyOn((adapter as unknown as { logger: { warn: () => void } }).logger, 'warn');
+    await adapter.initialize({});
+    const client = (adapter as unknown as { client: Launching }).client;
+
+    await expect(client.inject()).resolves.toBeUndefined();
+
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('re-inject'),
+      expect.objectContaining({ sessionId: 'sess-handover', action: 'page_reinject_failed', error: 'ready timeout' }),
+    );
+  });
+
+  // 1.34.8 waits for WhatsApp Web's socket under authTimeoutMs too, and that wait rejects with Puppeteer's error.
+  const socketWaitTimeout = (): Error =>
+    Object.assign(new Error('Waiting failed: 30000ms exceeded'), { name: 'TimeoutError' });
+
+  it.each<[string, Array<() => Promise<void>>]>([
+    ['the launch itself', [() => Promise.reject(socketWaitTimeout())]],
+    ['the inject that took over', [aborted, () => Promise.reject(socketWaitTimeout())]],
+  ])('reports the socket wait running out in %s as the auth timeout', async (_where, injects) => {
+    launchWith(injects);
+    const adapter = newAdapter();
+    const onError = jest.fn();
+
+    await expect(adapter.initialize({ onError })).rejects.toBe('auth timeout');
+    expect(onError).toHaveBeenCalledWith('auth timeout');
+  });
+
+  it('leaves any other failure of the launch as it is', async () => {
+    const failure = new Error('Failed to launch the browser process!');
+    launchWith([() => Promise.reject(failure)]);
+
+    await expect(newAdapter().initialize({})).rejects.toBe(failure);
   });
 });

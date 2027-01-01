@@ -135,7 +135,13 @@ write a `messages` row, so status posts and message edits are checked against th
 counting into it. Clearing or deleting a chat removes its stored rows, so that chat's sends today
 stop counting toward either cap, and the next send to it counts as a new conversation.
 
-Still not implemented: there are no per-minute or per-hour caps and no media-specific delay. With
+Also opt-in, with `SEND_PACING_ENABLED` on or off: `SEND_PACING_MIN_GAP_MS`, or a session's own
+`config.minGapMs`, sets the least time between two sends of a session, and `SEND_PACING_MAX_PER_HOUR`,
+or its `config.maxPerHour`, the most sends in any 60 minutes. A send that comes sooner, or is one too
+many, is refused, and a bulk batch waits. `randomizeDelay` adds its jitter to that wait too when it is longer
+than the batch's delay, so the items do not go out evenly spaced.
+
+Still not implemented: there is no per-minute cap and no media-specific delay. With
 pacing off — the default — the guidelines below are operator discipline, not something the gateway
 enforces.
 
@@ -318,7 +324,7 @@ Dependencies (`whatsapp-web.js`, Puppeteer, NestJS, etc.) may have vulnerabiliti
 
 **Mitigation Strategies:**
 
-> **Current state:** the real dependency check is a dedicated `audit` job in `ci.yml` running `npm run check:audit` over the root tree and `npm audit --audit-level=high` over `dashboard/` and `sdk/javascript/` (on push and PR); it is deliberately split out of the `Lint` job so a newly published advisory cannot abort the other quality gates. `check:audit` keeps the `high` threshold but applies it per advisory, so one with no patched version can be excused by id in `scripts/check-audit.mjs` (with its reason and removal condition recorded, and a stale entry failing the job) instead of lowering the bar for everything. `js-sdk-release.yml` audits `sdk/javascript/` before it publishes the SDK. `release.yml` repeats the root and dashboard audits, the two trees the image ships, and additionally runs a Trivy image scan (`CRITICAL,HIGH`, `ignore-unfixed`) against an explicit `.trivyignore` before the release tags are promoted. Dependabot PRs cover npm for `/`, `/dashboard` and `/sdk/javascript`, and pip, maven, composer and gomod for the other four SDKs (weekly), GitHub Actions (monthly), the Dockerfile base image and the `docker-compose.yml` images (weekly; PostgreSQL and Redis majors ignored, and a postgres, redis or pgsty/silo bump fails `compose-parity.spec.ts` until `src/modules/docker/docker.service.ts` carries the same image reference), with version-pinned ignores (seven in the root tree, two in `/dashboard`) whose reasons and lift conditions are recorded in `.github/dependabot.yml`. Between releases, `.github/workflows/security-scan.yml` (Scheduled Security Scan) runs every Wednesday at 03:00 UTC and on demand: it repeats the `audit` job and the release Trivy scan against the published `latest` image on amd64 and arm64, so an advisory those gates would block fails a run within a week of being published; the amd64 Chrome for Testing binary stays outside what Trivy can see (see `.trivyignore`). Its `base-image-drift` job fails when the Dockerfile's two `node:22-slim` FROM digests disagree, or when the pin differs from what the tag serves today and either the tag has served that image for 7 or more days, or for 3 or more days with the pin last changed 28 or more days ago; it backstops a Dependabot digest refresh that is late or left unmerged. There is **no** Snyk integration. The workflow below is a recommended enhancement to add Snyk; its scheduled `npm audit` is already covered by `security-scan.yml`.
+> **Current state:** the real dependency check is a dedicated `audit` job in `ci.yml` running `scripts/check-audit.mjs` over each of the three npm trees, the root, `dashboard/` and `sdk/javascript/` (on push and PR); it is deliberately split out of the `Lint` job so a newly published advisory cannot abort the other quality gates. The script keeps the `high` threshold but applies it per advisory, so one with no patched version can be excused by id there (with the trees it covers, its reason and removal condition recorded, and a stale entry failing the job) instead of lowering the bar for everything. `.github/workflows/codeql.yml` runs CodeQL static analysis on pushes and pull requests to `main`, weekly on Thursdays at 04:00 UTC, and on demand across `javascript-typescript`, `go`, `python`, and `java-kotlin`. `js-sdk-release.yml` audits `sdk/javascript/` before it publishes the SDK. `release.yml` repeats the root and dashboard audits, the two trees the image ships, and additionally runs a Trivy image scan (`CRITICAL,HIGH`, `ignore-unfixed`) against an explicit `.trivyignore` before the release tags are promoted. Dependabot PRs cover npm for `/`, `/dashboard` and `/sdk/javascript`, and pip, maven, composer and gomod for the other four SDKs (weekly), GitHub Actions (monthly), the Dockerfile base image and the `docker-compose.yml` images (weekly; PostgreSQL and Redis majors ignored, and a postgres, redis or pgsty/silo bump fails `compose-parity.spec.ts` until `src/modules/docker/docker.service.ts` carries the same image reference), with version-pinned ignores (seven in the root tree, two in `/dashboard`) whose reasons and lift conditions are recorded in `.github/dependabot.yml`. Between releases, `.github/workflows/security-scan.yml` (Scheduled Security Scan) runs every Wednesday at 03:00 UTC and on demand: it repeats the npm `audit` job, runs Python (`pip-audit`) and PHP (`composer audit --locked`) SDK audits, performs a repository-wide Trivy filesystem scan, and repeats the release Trivy image scan against the published `latest` image on amd64 and arm64, so an advisory those gates would block fails a run within a week of being published; the amd64 Chrome for Testing binary stays outside what Trivy can see (see `.trivyignore`). Its `base-image-drift` job fails when the Dockerfile's two `node:22-slim` FROM digests disagree, or when the pin differs from what the tag serves today and either the tag has served that image for 7 or more days, or for 3 or more days with the pin last changed 28 or more days ago; it backstops a Dependabot digest refresh that is late or left unmerged. Its `chrome-drift` job compares the amd64 Chrome for Testing pin in the `Dockerfile` against the Chrome for Testing Stable channel and fails once a newer Stable build has been live (from its `Last-Modified` header) for 7 or more days, or for 3 or more days with the pin last changed 28 or more days ago (falling back to a 7-day pin-age grace if the header cannot be read), and also checks the arm64 `EXPECTED_ARM64_CHROMIUM_MAJOR` pin in the `Dockerfile` against Debian `bookworm-security/main/binary-arm64/Packages.xz`, failing when upstream moves to a new Chromium major (and warning if the mirror or index cannot be read). There is **no** Snyk integration. The workflow below is a recommended enhancement to add Snyk; its scheduled `npm audit` is already covered by `security-scan.yml`.
 
 ```yaml
 # .github/workflows/security.yml
@@ -347,16 +353,17 @@ jobs:
 
 **Dependency Management Policy:**
 
-| Action                                                                                             | Frequency                    |
-| -------------------------------------------------------------------------------------------------- | ---------------------------- |
-| npm audit (`high`, per-advisory allowlist via `check:audit`; dedicated `audit` job in CI)          | Every push / PR              |
-| Trivy image scan (`CRITICAL,HIGH`, `.trivyignore`)                                                 | Every release                |
-| Scheduled Security Scan (audit, Trivy on `latest` amd64 and arm64, base-image drift)               | Weekly (Wednesday 03:00 UTC) |
-| Snyk scan                                                                                          | Not configured (planned)     |
-| Dependabot PRs (npm: `/`, `/dashboard`, `/sdk/javascript`; the other SDKs; docker; docker-compose) | Weekly                       |
-| Dependabot PRs (github-actions)                                                                    | Monthly                      |
-| Major updates                                                                                      | Reviewed manually            |
-| Security patches                                                                                   | Immediate                    |
+| Action                                                                                                                                               | Frequency                                          |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| npm audit (`high`, per-advisory allowlist via `check:audit`; dedicated `audit` job in CI)                                                            | Every push / PR                                    |
+| CodeQL SAST (`.github/workflows/codeql.yml`: `javascript-typescript`, `go`, `python`, `java-kotlin`)                                                 | Every push / PR to `main` + Weekly (Thu 04:00 UTC) |
+| Trivy image scan (`CRITICAL,HIGH`, `.trivyignore`)                                                                                                   | Every release                                      |
+| Scheduled Security Scan (npm/Python/PHP audits, Trivy filesystem scan + image scan on `latest` amd64/arm64, base-image drift, Chrome/Chromium drift) | Weekly (Wednesday 03:00 UTC)                       |
+| Snyk scan                                                                                                                                            | Not configured (planned)                           |
+| Dependabot PRs (npm: `/`, `/dashboard`, `/sdk/javascript`; the other SDKs; docker; docker-compose)                                                   | Weekly                                             |
+| Dependabot PRs (github-actions)                                                                                                                      | Monthly                                            |
+| Major updates                                                                                                                                        | Reviewed manually                                  |
+| Security patches                                                                                                                                     | Immediate                                          |
 
 ---
 
@@ -552,10 +559,11 @@ The gateway enforces HTTP request throttling (`@nestjs/throttler`, registered gl
 | `SIMULATE_TYPING` / `SIMULATE_TYPING_MAX_MS`          | on / 5000 ms               | Typing pause, text sends only (`send-text` / `send-template`) |
 
 These bound API traffic and bulk pacing — they are **not** per-session WhatsApp send caps. The
-gateway counts no messages per minute or hour, and counts per UTC day only when
-`SEND_PACING_ENABLED=true`, which is off by default; with it off, staying inside WhatsApp's
-undocumented limits remains entirely the operator's responsibility. The thresholds below are targets
-for operator-side monitoring, not values the gateway enforces.
+gateway counts no messages per minute, per hour only when `SEND_PACING_MAX_PER_HOUR` or a session's
+`config.maxPerHour` sets a cap, and per UTC day only when `SEND_PACING_ENABLED=true`. Both are off by
+default; without them, staying inside WhatsApp's undocumented limits remains entirely the operator's
+responsibility. The thresholds below are targets for operator-side monitoring, not values the
+gateway enforces.
 
 **Monitoring Metrics:**
 

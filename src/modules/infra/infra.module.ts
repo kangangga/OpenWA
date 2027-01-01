@@ -3,6 +3,7 @@ import { InfraStatusController } from './infra-status.controller';
 import { InfraConfigController } from './infra-config.controller';
 import { InfraDataController } from './infra-data.controller';
 import { InfraDataService } from './infra-data.service';
+import { DatabaseSpaceService } from './database-space.service';
 import { InfraStorageController } from './infra-storage.controller';
 import { EngineModule } from '../../engine/engine.module';
 import { DockerModule } from '../docker';
@@ -29,6 +30,6 @@ if (process.env.QUEUE_ENABLED === 'true') {
     InfraStorageController,
     InfraLayoutController,
   ],
-  providers: [InfraDataService],
+  providers: [InfraDataService, DatabaseSpaceService],
 })
 export class InfraModule {}

@@ -95,6 +95,7 @@ export const WEBHOOK_EVENTS = [
   'presence.update',
   'event.response',
   'poll.vote',
+  'chat.update',
   'group.join',
   'group.leave',
   'group.update',
@@ -131,11 +132,13 @@ export class CreateWebhookDto {
     type: String,
     isArray: true,
     minItems: 1,
+    maxItems: WEBHOOK_EVENTS.length + 1,
   })
   @IsOptional()
   @ToStrictArray()
   @IsArray()
   @ArrayMinSize(1)
+  @ArrayMaxSize(WEBHOOK_EVENTS.length + 1)
   // Must include '*' (wildcard subscribe-all) alongside the known events.
   @IsIn([...WEBHOOK_EVENTS, '*'], { each: true })
   events?: string[];
@@ -194,6 +197,7 @@ export class CreateWebhookDto {
       'retry). An event that exhausts them is recorded in GET /api/webhooks/delivery-failures; the webhook ' +
       'stays active.',
     example: 3,
+    type: 'integer',
     minimum: 0,
     maximum: 5,
   })
@@ -221,22 +225,25 @@ export class UpdateWebhookDto {
     type: String,
     isArray: true,
     minItems: 1,
+    maxItems: WEBHOOK_EVENTS.length + 1,
   })
   @ValidateIf((_: UpdateWebhookDto, v: unknown) => v !== undefined)
   @ToStrictArray()
   @IsArray()
   @ArrayMinSize(1)
+  @ArrayMaxSize(WEBHOOK_EVENTS.length + 1)
   @IsIn([...WEBHOOK_EVENTS, '*'], { each: true })
   events?: string[];
 
   @ApiPropertyOptional({
-    // No `minLength` here, unlike create: this route also accepts the empty string as "clear the
-    // secret", so a 16 in the schema would reject a value the route honours. The floor still applies
+    // No `minLength` here, unlike create: this route also accepts the empty string, or null, as "clear
+    // the secret", so a 16 in the schema would reject a value the route honours. The floor still applies
     // to every other value, which only the description can say.
     description:
-      'Secret key for HMAC signature. At least 16 characters, or an empty string to clear it. ' +
+      'Secret key for HMAC signature. At least 16 characters, or an empty string or null to clear it. ' +
       'Never returned by any webhook route.',
     maxLength: 255,
+    nullable: true,
     // Deliberately no `example`, unlike create. This route patches a webhook that is already
     // signing deliveries, and a prefilled secret submitted whole would replace a working key with
     // a published one: every later delivery still verifies, so nothing looks broken while the
@@ -287,6 +294,7 @@ export class UpdateWebhookDto {
       'Total delivery attempts per event, including the first (0 and 1 both mean a single attempt). Same ' +
       'range the create route enforces.',
     example: 3,
+    type: 'integer',
     minimum: 0,
     maximum: 5,
   })
@@ -446,11 +454,12 @@ export class WebhookDeliveryFailureDto {
 export class RedriveWebhookDeliveriesDto {
   @ApiPropertyOptional({
     description: "Only rows of this session. Narrows within the calling key's allowedSessions, never past it.",
-    example: 'my-session',
+    example: '0a941dac-a965-45e7-b318-74ae8be134f0',
   })
   @IsOptional()
   @ToStrictString()
   @IsString()
+  @MinLength(1)
   @MaxLength(128)
   sessionId?: string;
 
@@ -479,6 +488,7 @@ export class RedriveWebhookDeliveriesDto {
   @ApiPropertyOptional({
     description: 'Max rows replayed by this call (1-500, default 100).',
     example: 100,
+    type: 'integer',
     minimum: 1,
     maximum: 500,
   })
@@ -510,7 +520,8 @@ export class WebhookRedriveResultDto {
   @ApiProperty({
     description:
       'Selected rows not replayed: a hook cancelled the replay, or the row or its webhook changed during the call. ' +
-      'Rows of a removed, disabled or unsubscribed webhook are left out before the batch and not counted.',
+      'Also a row whose message has a delete or an edit still waiting to be stored: left as it is and not counted in ' +
+      '`remaining`. Rows of a removed, disabled or unsubscribed webhook are left out before the batch and not counted.',
     example: 0,
   })
   skipped!: number;
@@ -518,7 +529,9 @@ export class WebhookRedriveResultDto {
   @ApiProperty({
     description:
       'Rows the redrive would still take after this call: replayable, in scope, with an active webhook subscribed ' +
-      'to the event.',
+      'to the event. Not counting rows skipped because their message has a change still waiting to be stored; once ' +
+      'it is stored, an announced revoke (`message.revoked`) leaves such a row with no event data, while a delete ' +
+      'through the API or an edit may keep a changed copy (`replayable: true`).',
     example: 0,
   })
   remaining!: number;

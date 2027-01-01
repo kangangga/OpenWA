@@ -1,4 +1,6 @@
-import type { GroupMetadata, WASocket } from '@whiskeysockets/baileys';
+import { randomBytes } from 'node:crypto';
+import type * as BaileysLib from '@whiskeysockets/baileys';
+import type { BinaryNode, GroupMetadata, WAMessage, WASocket } from '@whiskeysockets/baileys';
 import {
   Group,
   GroupInfo,
@@ -15,10 +17,19 @@ import { assertReadableImage, resolveMediaBuffer } from './baileys-messaging';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
 import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
+import { markNothingSent } from '../../common/errors/engine-not-sent.error';
 import { InvalidInviteCodeError } from '../../common/errors/invalid-invite-code.error';
 import { type createLogger } from '../../common/services/logger.service';
-import { BAILEYS_QUERY_BUDGET_MS, confirmedWrite, withQueryDeadline } from './baileys-query-deadline';
-import { toParticipantWid } from '../identity/wa-id';
+import {
+  BAILEYS_QUERY_BUDGET_MS,
+  acceptedByWhatsApp,
+  confirmedWrite,
+  listenForAnswer,
+  withQueryDeadline,
+} from './baileys-query-deadline';
+import { toParticipantWid, userPart } from '../identity/wa-id';
+import { assertBuildableId } from './baileys-identity-query';
+import { ADDED_BY_PHONE_NUMBER, isRefused } from './participant-outcomes';
 
 /**
  * Group-domain operations extracted from BaileysAdapter. The adapter keeps the public
@@ -35,23 +46,36 @@ export interface BaileysGroupsHost {
   toNeutralJid(jid: string): string;
   toEngineJid(jid: string): string;
   normalizedSelfJid(): string;
+  /**
+   * The digits of the phone number WhatsApp reported for a LID and for no other, or null. A number that was only
+   * looked up does not count, nor one reported for two LIDs: a write goes to whoever holds that number.
+   */
+  phoneOfLid(lid: string): Promise<string | null>;
+  /** The LID WhatsApp holds for a phone number, or null when it holds none. Asks WhatsApp. */
+  lidOfPhone(phone: string): Promise<string | null>;
   /** Learn lid->pn pairs (write-through to the persistent table); no-ops pairs missing either side. */
   addLidMappings(mappings: { lid?: string; pn?: string }[]): void;
   /** Drop the group's cached metadata, which a group send reuses: its members or settings are changing. */
   forgetGroupMetadata?(groupId: string): void;
+  /** Lazily loaded @whiskeysockets/baileys module (ESM-only; loaded on first connect, not at boot). */
+  loadLib(): Promise<typeof BaileysLib>;
+  /** An id for a change that is about to go out, recorded so that its receipts are skipped. */
+  newChangeId(): Promise<string>;
+  /** Keep a change that went out, for a device that cannot read it and asks again (see BaileysMessagingHost). */
+  rememberOwnChange?(change: WAMessage): void;
 }
 
 /**
  * WA error code of a SERVER-refused Baileys query, or undefined for a transport/local failure.
  *
  * A numeric `data` is the whole discriminator, and it is sufficient: `query()` runs
- * `assertNodeErrorFree(result)` before it returns (Socket/socket.js:133-135), and that throws
- * `new Boom(text, { data: +errNode.attrs.code })` (WABinary/generic-utils.js:57). So every refusal
+ * `assertNodeErrorFree(result)` before it returns (Socket/socket.js), and that throws
+ * `new Boom(text, { data: +errNode.attrs.code })` (WABinary/generic-utils.js). So every refusal
  * that can reach a caller through `query()` already carries its WA code as a number.
  *
  * There used to be a second branch reading `output.statusCode` whenever `data !== undefined`,
  * meant for `extractGroupMetadata`'s error-node throw (Socket/groups.js). It did the opposite of
- * its purpose: Boom's constructor destructures `data = null` (@hapi/boom lib/index.js:77), so NO
+ * its purpose: Boom's constructor destructures `data = null` (@hapi/boom lib/index.js), so NO
  * Boom ever has `data === undefined` and the guard was always true. Every transport Boom therefore
  * matched — `Boom('Connection Closed', { statusCode: 428 })` returned 428, inside the 4xx window,
  * so a dead socket was reported as `403 admin rights or permissions may be missing`. The branch was
@@ -125,6 +149,30 @@ export function toEngineParticipants(participants: string[], toEngineJid: (jid: 
   return participants.map(p => toEngineJid(toParticipantWid(p)));
 }
 
+/** Somebody a group request is about. Without a `jid` WhatsApp is not asked about them. */
+type AskedPerson = { id: string; jid?: string };
+
+/** What the library reads of one person in WhatsApp's answer. The answer to join requests has no phone number. */
+type PersonAnswer = { status: string; jid?: string; phoneNumber?: string };
+
+/** The ids to ask WhatsApp about, each once: a LID and a phone number can name the same person. */
+const askedAbout = (people: AskedPerson[]): string[] => [...new Set(people.flatMap(({ jid }) => jid ?? []))];
+
+/** The children of `node` with this tag. */
+const childNodes = (node: BinaryNode | undefined, tag: string): BinaryNode[] =>
+  Array.isArray(node?.content) ? node.content.filter(child => child.tag === tag) : [];
+
+/**
+ * The request the library's `groupCreate` and `groupLeave` make, answered with WhatsApp's own node. Both of those drop
+ * the `error` WhatsApp puts on an entry it turned down, inside an answer that is otherwise a success.
+ */
+const askGroupServer = (sock: WASocket, request: BinaryNode): Promise<BinaryNode> =>
+  sock.query({
+    tag: 'iq',
+    attrs: { to: '@g.us', type: 'set', xmlns: 'w:g2' },
+    content: [request],
+  }) as Promise<BinaryNode>;
+
 /** The neutral method tokens — Baileys' wire tokens are already this vocabulary. */
 const MEMBERSHIP_REQUEST_METHODS: readonly GroupMembershipRequestMethod[] = [
   'invite_link',
@@ -188,11 +236,6 @@ export class BaileysGroups {
     }
   }
 
-  /** Neutral → engine id fold for participant/mention lists. */
-  private toEngineParticipants(participants: string[]): string[] {
-    return toEngineParticipants(participants, jid => this.host.toEngineJid(jid));
-  }
-
   async getGroups(): Promise<Group[]> {
     this.host.ensureReady();
     // groupFetchAllParticipating yields {} for BOTH an unanswered query and an account with no
@@ -222,7 +265,7 @@ export class BaileysGroups {
     this.host.ensureReady();
     try {
       const metadata = await withQueryDeadline(
-        this.sock().groupMetadata(groupId),
+        this.sock().groupMetadata(this.host.toEngineJid(groupId)),
         this.queryBudgetMs,
         'WhatsApp did not answer the group metadata query in time',
       );
@@ -259,15 +302,46 @@ export class BaileysGroups {
    * does WA code 408: a server timeout does not say whether the group was created.
    */
   async createGroup(name: string, participants: string[]): Promise<Group> {
-    this.host.ensureReady();
-    const metadata = await mapServerRefusal(
+    let sock: WASocket;
+    let engineParticipants: string[];
+    try {
+      this.host.ensureReady();
+      this.assertParticipants(participants);
+      const people = await this.namedByPhone(participants);
+      engineParticipants = askedAbout(people.map(({ id, jid }) => ({ id, jid: jid ?? id })));
+      sock = this.sock();
+    } catch (error) {
+      throw markNothingSent(error);
+    }
+    const answer = await mapServerRefusal(
       'Creating the group',
-      () => this.sock().groupCreate(name, this.toEngineParticipants(participants)),
+      () =>
+        askGroupServer(sock, {
+          tag: 'create',
+          // The key is what WhatsApp tells a repeat of this create by, in the form the library gives it.
+          attrs: { subject: name, key: `3EB0${randomBytes(9).toString('hex').toUpperCase()}` },
+          content: engineParticipants.map(jid => ({ tag: 'participant', attrs: { jid } })),
+        }),
       error => {
         const code = refusedStatusCode(error);
         return code === 408 ? undefined : code;
       },
-    );
+    ).catch((error: unknown) => {
+      // A server 4xx IQ refusal (excluding 408 timeout) created no group, matching GroupService.contactedNobody.
+      throw error instanceof EngineRefusedError ? markNothingSent(error) : error;
+    });
+    const [group] = childNodes(answer, 'group');
+    if (!group?.attrs.id) {
+      throw new Error("WhatsApp's answer to the create names no group");
+    }
+    const metadata = {
+      id: group.attrs.id.includes('@') ? group.attrs.id : `${group.attrs.id}@g.us`,
+      subject: group.attrs.subject,
+      // Everyone asked for is listed: WhatsApp marks who it did not add with an `error`.
+      participants: childNodes(group, 'participant')
+        .filter(({ attrs }) => !attrs.error)
+        .map(({ attrs }) => ({ id: attrs.jid, phoneNumber: attrs.phone_number, admin: attrs.type ?? null })),
+    } as GroupMetadata;
     return mapBaileysGroup(metadata, this.host.normalizedSelfJid(), jid => this.host.toNeutralJid(jid));
   }
 
@@ -288,8 +362,65 @@ export class BaileysGroups {
   }
 
   /**
+   * Refuses a malformed participant, as whatsapp-web.js does. A privacy id this session knows no phone for goes, as
+   * written, into a removal, a promotion, a demotion or a new group, and WhatsApp is waited on for its answer about it.
+   */
+  private assertParticipants(participants: string[]): void {
+    participants.forEach(id => assertBuildableId(id, toParticipantWid(id)));
+  }
+
+  /**
+   * WhatsApp takes people into a group by phone number: it refuses a whole add that names one of them by a LID alone.
+   * Somebody given as a LID is named by the number behind it, and by nothing when this session does not know that.
+   */
+  private async namedByPhone(participants: string[]): Promise<AskedPerson[]> {
+    const people: AskedPerson[] = [];
+    for (const id of participants.map(toParticipantWid)) {
+      const phone = id.endsWith('@lid') ? await this.host.phoneOfLid(id) : undefined;
+      if (phone === null) people.push({ id });
+      else people.push({ id, jid: this.host.toEngineJid(phone ? `${phone}@c.us` : id) });
+    }
+    return people;
+  }
+
+  /**
+   * What became of each person, by the id and in the order the caller named them; an answer about somebody under an id
+   * nobody was named by comes last. WhatsApp answers with the id the group uses, mostly a LID, and the phone number
+   * beside it. In the answer to an add, somebody named by number alone has no account.
+   */
+  private outcomes(
+    people: AskedPerson[],
+    answers: PersonAnswer[],
+    notAsked: Pick<ParticipantOperationResult, 'status' | 'message'>,
+  ): ParticipantOperationResult[] {
+    const outcome = (id: string, { status, jid, phoneNumber }: PersonAnswer): ParticipantOperationResult => ({
+      id,
+      success: status === '200',
+      status: !jid && phoneNumber ? 404 : Number.isFinite(Number(status)) ? Number(status) : undefined,
+    });
+    // An answer that names another LID than the one the caller gave is about another account, whatever its number.
+    const ofAnother = (id: string, answered?: string) =>
+      id.endsWith('@lid') && !!answered?.endsWith('@lid') && userPart(answered) !== userPart(id);
+    const unclaimed = new Set(answers);
+    const named = people.map(({ id, jid }) => {
+      if (!jid) return { id, success: false, ...notAsked };
+      const answer = answers.find(each => (each.jid === jid || each.phoneNumber === jid) && !ofAnother(id, each.jid));
+      if (answer) unclaimed.delete(answer);
+      return answer && outcome(id, answer);
+    });
+    const others = [...unclaimed].map(answer =>
+      outcome(this.host.toNeutralJid(answer.phoneNumber ?? answer.jid ?? ''), answer),
+    );
+    // Somebody with no answer of their own is told by one of the others, when there is one, and else said nothing of.
+    const told = named.flatMap((result, at) =>
+      result ? [result] : others.length ? [] : [{ id: people[at].id, success: false }],
+    );
+    return [...told, ...others];
+  }
+
+  /**
    * Baileys `groupParticipantsUpdate` resolves a per-participant `[{status, jid}]` array where
-   * `status` is the server's error attr or '200' (Socket/groups.js:153-155) — discarding it turned
+   * `status` is the server's error attr or '200' (Socket/groups.js) — discarding it turned
    * every not-admin/not-registered/already-member refusal into a reported success. Map the entries
    * verbatim; THROW only when the operation failed for every requested participant (a refusal of
    * the operation itself → HTTP 403) or the server returned no outcome at all.
@@ -307,26 +438,32 @@ export class BaileysGroups {
     action: 'add' | 'remove' | 'promote' | 'demote',
   ): Promise<ParticipantOperationResult[]> {
     this.host.ensureReady();
+    this.assertParticipants(participants);
+    const people: AskedPerson[] =
+      action === 'add'
+        ? await this.namedByPhone(participants).catch((error: unknown) => {
+            throw markNothingSent(error);
+          })
+        : participants.map(toParticipantWid).map(id => ({ id, jid: this.host.toEngineJid(id) }));
+    const asked = askedAbout(people);
     // An unanswered query yields [], which the empty-results guard below would report as a refusal
     // — a dead transport sold to the caller as a permissions problem.
-    const raw = await this.groupWrite(groupId, `The participant ${action}`, () =>
-      withQueryDeadline(
-        this.sock().groupParticipantsUpdate(groupId, this.toEngineParticipants(participants), action),
-        this.queryBudgetMs,
-        `WhatsApp did not answer the participant ${action} in time`,
-      ),
-    );
-    const results: ParticipantOperationResult[] = (raw ?? []).map(entry => ({
-      id: entry.jid ? this.host.toNeutralJid(entry.jid) : '',
-      success: entry.status === '200',
-      status: Number.isFinite(Number(entry.status)) ? Number(entry.status) : undefined,
-    }));
+    const raw = asked.length
+      ? await this.groupWrite(groupId, `The participant ${action}`, () =>
+          withQueryDeadline(
+            this.sock().groupParticipantsUpdate(groupId, asked, action),
+            this.queryBudgetMs,
+            `WhatsApp did not answer the participant ${action} in time`,
+          ),
+        )
+      : [];
+    const results = this.outcomes(people, raw ?? [], { status: 400, message: ADDED_BY_PHONE_NUMBER });
     if (results.length === 0) {
       throw new EngineRefusedError(
         `groupParticipantsUpdate(${action}) returned no per-participant outcome for group ${groupId}`,
       );
     }
-    if (results.every(r => !r.success)) {
+    if (results.every(isRefused)) {
       const detail = results.map(r => `${r.id || '?'} (${r.status ?? '?'})`).join(', ');
       throw new EngineRefusedError(
         `${action}Participants failed for all ${results.length} participant(s) in group ${groupId}: ${detail}`,
@@ -340,9 +477,14 @@ export class BaileysGroups {
     // Wrapped like every other group write in this file. Without it WhatsApp's refusal for an
     // unknown or already-left group reached the client as an opaque 500; its not-found answers 404,
     // as whatsapp-web.js does after resolving the chat.
-    await this.groupWrite(groupId, 'Leaving the group', () =>
-      this.confirmed(this.sock().groupLeave(groupId), 'leaving the group'),
-    );
+    await this.groupWrite(groupId, 'Leaving the group', async () => {
+      const request = { tag: 'leave', attrs: {}, content: [{ tag: 'group', attrs: { id: groupId } }] };
+      const answer = await this.confirmed(askGroupServer(this.sock(), request), 'leaving the group');
+      const [group] = childNodes(childNodes(answer, 'leave')[0], 'group');
+      if (!group) throw new EngineTransportError('WhatsApp did not confirm leaving the group');
+      const code = Number(group.attrs.error ?? 200);
+      if (code !== 200) throw Object.assign(new Error(`WhatsApp answered ${code} to the leave`), { data: code });
+    });
   }
 
   async setGroupSubject(groupId: string, subject: string): Promise<void> {
@@ -364,8 +506,8 @@ export class BaileysGroups {
    * getGroups regardless of role — so the refusal lands on ids the caller has just been handed.
    * Both failure shapes are surfaced rather than flattened into a code: a refusal rejects with a
    * Boom carrying the WA code (403, like every other admin-gated group operation), while an
-   * unanswered query resolves undefined, which coalescing to '' turned into the meaningless link
-   * "https://chat.whatsapp.com/" behind a 200.
+   * answer that carries no code resolves undefined, which coalescing to '' turned into the
+   * meaningless link "https://chat.whatsapp.com/" behind a 200.
    */
   async getGroupInviteCode(groupId: string): Promise<string> {
     this.host.ensureReady();
@@ -451,9 +593,7 @@ export class BaileysGroups {
     // Both map to a 400. A transport failure (dropped socket, timeout) is NOT a refused invite:
     // folding it into the 400 makes a dead connection look like a bad code, so it propagates.
     //
-    // That guarantee needs the deadline to hold at all. An UNANSWERED query also resolves undefined
-    // — it never reaches the catch — so without a clock of our own it lands on the same `if (!jid)`
-    // as a genuinely bad code and answers 400, which is precisely what the paragraph above forbids.
+    // An unanswered join gets its 503 from the deadline, well before Baileys gives up on it at 60 s.
     let jid: string | undefined;
     try {
       jid = await withQueryDeadline(
@@ -566,14 +706,33 @@ export class BaileysGroups {
   }
 
   /**
-   * Not an IQ: `updateMemberLabel` relays a GROUP_MEMBER_LABEL_CHANGE protocol message to the group and
-   * resolves with its message id once sent, so a 4xx here is the group lookup the relay depends on.
+   * Not an IQ but a protocol message to the group, relayed here as the library's `updateMemberLabel` does, under an id
+   * chosen ahead so that WhatsApp's answer to it is read, and with the reason WhatsApp Web gives for a cleared label. A
+   * code of a request here is that of the group lookup the relay depends on.
    */
   async setGroupMemberLabel(groupId: string, label: string): Promise<void> {
     this.host.ensureReady();
-    await this.groupWrite(groupId, 'Setting the member label', () =>
-      this.confirmed(this.sock().updateMemberLabel(groupId, label), 'the member label change'),
-    );
+    await this.groupWrite(groupId, 'Setting the member label', async () => {
+      const { proto } = await this.host.loadLib();
+      const messageId = await this.host.newChangeId();
+      const sock = this.sock();
+      const answer = listenForAnswer(sock, messageId);
+      const message = {
+        protocolMessage: {
+          type: proto.Message.ProtocolMessage.Type.GROUP_MEMBER_LABEL_CHANGE,
+          memberLabel: { label, labelTimestamp: Math.floor(Date.now() / 1000) },
+        },
+      };
+      const relayed = sock.relayMessage(groupId, message, {
+        messageId,
+        additionalNodes: [
+          { tag: 'meta', attrs: { tag_reason: label ? 'user_update' : 'user_delete', appdata: 'member_tag' } },
+        ],
+      });
+      await this.confirmed(relayed, 'the member label change');
+      this.host.rememberOwnChange?.({ key: { remoteJid: groupId, fromMe: true, id: messageId }, message });
+      await acceptedByWhatsApp(answer, this.queryBudgetMs, 'the member label change');
+    });
   }
 
   async getGroupMembershipRequests(groupId: string): Promise<GroupMembershipRequest[]> {
@@ -615,11 +774,34 @@ export class BaileysGroups {
   }
 
   /**
+   * The id under which `pending` lists this person's request, or undefined when they have none. A row carries its
+   * person's other id only when WhatsApp tells it, so that one is looked up. Somebody whose phone number this session
+   * does not know, among people listed by theirs, is asked about as given.
+   */
+  private async listedAs(id: string, pending: Record<string, string>[]): Promise<string | undefined> {
+    const jid = this.host.toEngineJid(id);
+    const isLid = jid.endsWith('@lid');
+    const find = (one: string) => pending.find(row => [row.jid, row.phone_number].includes(one))?.jid;
+    const listed = find(jid);
+    if (listed || pending.every(row => row.phone_number || row.jid?.endsWith('@lid') === isLid)) return listed;
+    if (!isLid) {
+      const lid = await this.host.lidOfPhone(id);
+      return lid ? find(lid) : undefined;
+    }
+    const phone = await this.host.phoneOfLid(id);
+    if (!phone) return jid;
+    // By the number alone: a row that tells another LID for that number is somebody else's request.
+    const byPhone = this.host.toEngineJid(`${phone}@c.us`);
+    return pending.find(row => row.jid === byPhone)?.jid;
+  }
+
+  /**
    * `groupRequestParticipantsUpdate` resolves the same per-jid `[{status, jid}]` shape as the
-   * participant writes (status is the server's error attr or '200', Socket/groups.js:116-139), and
-   * the same guards apply — but only when the caller NAMED requesters. Baileys has no act-on-all
-   * form, so an omitted list enumerates the pending queue first; an empty queue is a legitimate
-   * no-op that resolves [], not a refusal.
+   * participant writes (status is the server's error attr or '200', Socket/groups.js), and
+   * the same guards apply — but only when the caller NAMED requesters. The pending queue is listed
+   * first: Baileys has no act-on-all form, so an omitted list takes all of it, and an empty queue is
+   * a legitimate no-op that resolves [], not a refusal. A named person who is not in it is a 404 of
+   * their own, since WhatsApp can refuse the whole approval that names one, with a server error.
    */
   private async runMembershipRequestsUpdate(
     groupId: string,
@@ -627,34 +809,32 @@ export class BaileysGroups {
     action: 'approve' | 'reject',
   ): Promise<ParticipantOperationResult[]> {
     this.host.ensureReady();
-    let targets: string[];
-    if (participants) {
-      targets = this.toEngineParticipants(participants);
-    } else {
-      const pending = await this.groupWrite(groupId, `Listing the membership requests to ${action}`, () =>
+    if (participants) this.assertParticipants(participants);
+    const pending =
+      (await this.groupWrite(groupId, `Listing the membership requests to ${action}`, () =>
         withQueryDeadline(
           this.sock().groupRequestParticipantsList(groupId),
           this.queryBudgetMs,
           'WhatsApp did not answer the membership-request list query in time',
         ),
-      );
-      targets = (pending ?? []).map(attrs => attrs.jid).filter((jid): jid is string => Boolean(jid));
-      if (targets.length === 0) {
-        return [];
-      }
+      )) ?? [];
+    const people: AskedPerson[] = [];
+    if (participants) {
+      for (const id of participants.map(toParticipantWid)) people.push({ id, jid: await this.listedAs(id, pending) });
+    } else {
+      people.push(...pending.flatMap(({ jid }) => (jid ? [{ id: this.host.toNeutralJid(jid), jid }] : [])));
     }
-    const raw = await this.groupWrite(groupId, `Membership-request ${action}`, () =>
-      withQueryDeadline(
-        this.sock().groupRequestParticipantsUpdate(groupId, targets, action),
-        this.queryBudgetMs,
-        `WhatsApp did not answer the membership-request ${action} in time`,
-      ),
-    );
-    const results: ParticipantOperationResult[] = (raw ?? []).map(entry => ({
-      id: entry.jid ? this.host.toNeutralJid(entry.jid) : '',
-      success: entry.status === '200',
-      status: Number.isFinite(Number(entry.status)) ? Number(entry.status) : undefined,
-    }));
+    const asked = askedAbout(people);
+    const raw = asked.length
+      ? await this.groupWrite(groupId, `Membership-request ${action}`, () =>
+          withQueryDeadline(
+            this.sock().groupRequestParticipantsUpdate(groupId, asked, action),
+            this.queryBudgetMs,
+            `WhatsApp did not answer the membership-request ${action} in time`,
+          ),
+        )
+      : [];
+    const results = this.outcomes(people, raw ?? [], { status: 404 });
     if (!participants) {
       return results;
     }

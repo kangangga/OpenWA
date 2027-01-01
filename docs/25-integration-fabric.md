@@ -54,9 +54,9 @@ correctness properties (its own pending map, a bounded timeout, and a drain in t
 come for free. A timeout resolves `504` and a mid-dispatch crash resolves `502`; the ingress job treats
 either as a failed delivery and retries or dead-letters it.
 
-The status a handler returns is not read on this path. Only a handler that throws, a timeout or a worker
-crash fails a delivery, so a handler that wants a retry has to throw; returning `{ status: 500 }` completes
-the job.
+The status, headers and body a handler returns are not read on this path; a value of another type is
+ignored. Only a handler that throws, a timeout or a worker crash fails a delivery, so a handler that wants
+a retry has to throw; returning `{ status: 500 }` completes the job.
 
 ## 25.3 Architecture
 
@@ -107,7 +107,7 @@ worker runs it with retries and a dead letter; with it off, it runs inline. See 
   (see §25.6). With the queue on it never runs the plugin inline: providers enforce short acknowledgement
   deadlines, so the controller fast-acks and defers the work to the queue, and dispatches inline only while
   Redis is unreachable. With the queue off (the default) a route without a `response` contract runs the
-  plugin inline before its `202`, for at most `INGRESS_DISPATCH_TIMEOUT_MS` (5 s), and a route with one is
+  plugin inline before its `202`, for at most 5 s (`INGRESS_DISPATCH_TIMEOUT_MS`, fixed, not a setting), and a route with one is
   acked first and then dispatched inline, without the queue's retries. An inline dispatch that fails files a
   dead letter and leaves the row for the reconciler, and a delivery on a route without a `response` contract
   for a plugin still being restored is acked at once and dispatched by the reconciler once the plugin is up
@@ -168,17 +168,19 @@ Four tables live on the data connection, each created by a hand-authored dual-di
 - **`conversation_mappings`** — the WhatsApp-chat ↔ external-conversation identity map, indexed in both
   directions, plus a `handoverState` column (`bot | human | closed`) the core reads before dispatching so
   a human-handled conversation deterministically stops the bot. `sessionId` is non-foreign-key provenance
-  because a mapping outlives a session.
+  because a mapping outlives a session: a row whose session or instance was deleted, or whose plugin was
+  taken off the session, is pruned `INGRESS_RETENTION_DAYS` (default 90) later. Uninstalling the plugin deletes its rows.
 - **`ingress_events`** — the persist-before-acknowledge row and the inbound deduplication oracle
   (`UNIQUE(pluginId, instanceId, providerDeliveryId)`, insert-or-skip). It also carries the dispatch-lifecycle
   markers the reconciler sweeps on: `dispatchState` (`pending | dispatched | failed`, `NULL` on rows
   that predate the columns on a synchronize-bootstrapped DB — "not watched"), `dispatchAttempts`, and
-  `lastDispatchAt`. New rows are `pending`; a recorded enqueue outcome flips them to `dispatched`;
+  `lastDispatchAt`. New rows are `pending`; a delivery that settles (dispatched inline, finished by its queue job, or dead-lettered by the worker) flips them to `dispatched`, and a queued row stays `pending` until then;
   `failed` is terminal (recovery continues via the DLQ row + redrive), except that a re-queued copy
   (see §25.4) that delivers moves the event to `dispatched` and retires the delivery's open DLQ row.
-  The row carries the **full request payload only while it is the sole durability handle** — from the
-  persist until the dispatch outcome is recorded. Once the dispatch tier owns the delivery (the BullMQ
-  job data, or the DLQ row on failure), the payload is retired to `NULL` and the row slims to its
+  The row carries the **full request payload only until the delivery settles**: from the
+  persist until the plugin has the delivery or the DLQ row holds it. While its job is queued the row
+  still carries the payload, so a job that Redis loses is replayed from the row (§25.7); the payload is
+  then retired to `NULL` and the row slims to its
   dedup marker plus `payloadHash` (a sha256 of the raw body kept for operator correlation). This keeps
   steady-state growth at a few hundred bytes per delivery instead of up to 2× `maxBodyBytes`; dedup
   rows are pruned on their own short window (`INGRESS_DEDUP_RETENTION_DAYS`, default 7 — a dedup
@@ -229,6 +231,21 @@ Four tables live on the data connection, each created by a hand-authored dual-di
   byte-identical copies within `INGRESS_DEDUP_RETENTION_DAYS` (a copy gets the route's ack and is not
   enqueued again); beyond that, handler idempotency is the only protection. The loader logs a warning
   for each such route that keeps the header-keyed default.
+  A captured signed request can also preclaim a predictable future delivery id when that header is
+  outside the signed bytes: the genuine delivery under that id is then acknowledged and suppressed
+  until the dedup marker expires. On a repeated id with different body bytes the host emits WARN
+  `ingress_dedup_body_mismatch` with `pluginId`, `instanceId` and `deliveryId`, and increments
+  `openwa_ingress_dedup_body_mismatches_total`. The default still acknowledges without dispatching:
+  providers whose retries change body bytes depend on this behavior. A historical row without a
+  payload fingerprint counts as a match.
+  A route for a provider whose retries are byte-identical may explicitly set
+  `dedupBodyMismatchAsNew: true`. A different body under an existing id then becomes a new delivery
+  with a deterministic body-specific row and queue key; its retries still collapse. The handler and
+  the `{id}` ack token retain the provider delivery id, including on queued retries, reconciliation
+  and redrive, so the handler sees the same `req.deliveryId` for both bodies; section 25.7 says how
+  such a handler keys its side effects. The flag defaults to false. Enabling it for a provider whose
+  retries change bytes can send duplicate WhatsApp messages; it does not authenticate the delivery
+  header or replace handler idempotency.
   The value of a route's declared signature header (hmac-sha256 or shared-secret) is redacted from the
   persisted and enqueued payload, like the well-known signature headers, so the plugin's handler sees
   `[redacted]` in its place.
@@ -264,22 +281,33 @@ Four tables live on the data connection, each created by a hand-authored dual-di
 Persist-before-acknowledge; best-effort de-duplication keyed by a stable provider delivery id and queue
 job id; per-instance fairness via a token bucket; and a dead-letter record with bounded redrive. On the
 queued worker path, an **in-process** per-conversation lock prevents concurrent starts for the same lane;
-strict FIFO is not preserved across retry/redrive, and the lock is single-node state rather than Redis or
-PostgreSQL state. When the queue is disabled, ingress dispatches inline after persisting and does not
-serialize concurrent same-conversation deliveries. A queued delivery falls back to the same inline
+strict FIFO is not preserved across retry/redrive, nor on a busy key: a delivery whose key is already
+running goes back to the delayed set starting at 250 ms and backing off exponentially with jitter on
+repeated bounces (up to a 16 s base / 32 s with jitter), so another delivery for that key arriving in
+between can run first. The lock is single-node state rather than Redis or PostgreSQL state. When the queue is
+disabled, ingress dispatches inline after persisting and does not serialize concurrent same-conversation
+deliveries. A queued delivery falls back to the same inline
 dispatch when Redis is unreachable. Before Redis has ever connected, queue calls wait for it at most
 `REDIS_CONNECT_TIMEOUT_MS` (5s when unset or 0) from the first one, then fall back at once until it
 connects. Providers already deliver over unordered, at-least-once HTTP, so plugin handlers must be
 idempotent and treat ingress as a reconciliation trigger.
 
-A plugin's webhook handler has **5 s** (`INGRESS_DISPATCH_TIMEOUT_MS`) to finish. The host cannot cancel a
+An inline plugin webhook handler has **5 s** (`INGRESS_DISPATCH_TIMEOUT_MS`, fixed, not a setting) to finish. Queued dispatch gets `SIMULATE_TYPING_MAX_MS` plus 5 s, capped at 25 s (10 s by default), below the default 30 s BullMQ lock. The host cannot cancel a
 handler that overruns it: the attempt is recorded as failed, the conversation lock is released and the
 delivery is retried (queued) or dead-lettered (inline), while the first run goes on and its work still
-lands. A handler that calls a slow upstream, or sends media, can therefore run twice for one delivery.
+lands. A handler that calls a slow upstream, or sends media, can therefore run twice for one delivery. A `ctx` call the overrunning run is still awaiting when the budget runs out rejects with a thrown `Error`, though a send it started may still be delivered, and a call it makes after that is refused.
 Key every side effect on the delivery id (`req.deliveryId`) and hand work that can outlast the budget to
-a background task instead of awaiting it in the handler. The budget is short because a queue-disabled
-deployment answers the provider only after the inline dispatch, and providers abandon a request within a
-few seconds.
+a background task instead of awaiting it in the handler. Even a plain text send may wait up to `SIMULATE_TYPING_MAX_MS` (5 s by default) for typing simulation before contacting the engine. Do not await message sends in hooks or webhook handlers: start the promise with a `.catch` handler and return promptly. Without the queue (`QUEUE_ENABLED` unset or false)
+every dispatch keeps the 5 s inline budget. A live delivery answers the provider only after the inline dispatch,
+and providers abandon a request within a few seconds; the replays of the reconciler and of a redrive, and the
+dispatch behind a route with a response contract, wait for no provider but run under the same budget. A handler
+that awaits a typing pause longer than that needs the queue.
+
+On a route that sets `dedupBodyMismatchAsNew` (section 25.6) the handler receives the same `req.deliveryId`
+for every body the host accepts under one provider delivery id. Key its side effects on a provider event
+identity taken from the signed body, or on `req.deliveryId` together with a hash of `req.rawBody`: keyed on
+the delivery id alone, the handler would treat the second body as a repeat and drop it. A byte-identical
+retry still shares the key.
 
 A queued, retried, reconciled or redriven delivery runs with what was decided when it was accepted: the
 verification verdict (a delivery stored before the verdict was recorded reads the route as it stands) and
@@ -298,9 +326,9 @@ an empty key (so a trailing or doubled slash looks for that key), and an array t
 A pointer that finds no string, number or boolean leaves the delivery on the per-instance lane; one
 written without its leading slash resolves as it always did.
 
-Persist-before-acknowledge alone is not delivery: a crash between the persist and the enqueue, or a
-fire-and-forget enqueue on a `response` route whose outcome is never recorded, would strand the row
-with the provider already acknowledged. The **ingress reconciler** closes that window: every
+Persist-before-acknowledge alone is not delivery: a crash between the persist and the enqueue, a
+fire-and-forget enqueue on a `response` route whose outcome is never recorded, or a queued job that
+Redis loses would strand the row with the provider already acknowledged. The **ingress reconciler** closes that window: every
 `INGRESS_RECONCILE_INTERVAL_MS` (default 60s, `0` disables; a blank value falls back to the
 default, and a negative or unparseable value fails the boot) it re-dispatches a bounded batch
 (`INGRESS_RECONCILE_BATCH_SIZE`, default 50) of `pending` rows whose last activity is older than a
@@ -311,15 +339,65 @@ the crashed live path may have enqueued. The stored row is sufficient for re-dis
 provenance; the conversation lane is re-derived from the current manifest. After
 `INGRESS_RECONCILE_MAX_ATTEMPTS` (default 5) the row goes `failed` and a dead-letter row is
 guaranteed to exist **before** the row's payload is retired, so recovery continues through the
-bounded redrive path instead of an infinite replay loop; a successful replay likewise retires the
-row's payload with the `dispatched` mark and retires any live-path dead-letter row for the same
-delivery so a later redrive never double-delivers. The replay looks the queue job up first: a job
-still in the queue or completed, or a live or completed re-queued copy of it, takes the `dispatched`
-mark without a second enqueue, and a job that failed with no such copy is not replayed: the row goes
-`failed` with a dead-letter row guaranteed as above, so none is written while a copy can still
-deliver. A `pending` row found without a payload (only possible for imported/corrupt history —
-payloads are retired only with a recorded outcome) is excluded from the sweep and never replayed
-empty; nothing logs it, and it stays `pending` until `INGRESS_DEDUP_RETENTION_DAYS` prunes it.
+bounded redrive path instead of an infinite replay loop; an inline replay that succeeds retires the
+row's payload with the `dispatched` mark, and every successful replay retires any live-path
+dead-letter row for the same delivery so a later redrive never double-delivers. The replay looks the
+queue job up first. A job that is waiting, running or delayed, or a live re-queued copy of it, owns
+the delivery: the row keeps its payload and stays `pending` for the worker to settle, and the sweep
+looks at it again after fifteen minutes (it remembers up to 1000 such rows together with the
+unreadable ones below, and a restart forgets them). Live jobs do not hold the sweep back: a
+pass that fills its batch is followed by one that goes on after its last row, oldest first, and any
+other pass is followed by one that starts again at the oldest row, so a stranded row behind N other
+pending rows older than the grace period is looked at within ceil((N + 1) /
+`INGRESS_RECONCILE_BATCH_SIZE`) passes whatever those rows' jobs are doing: with the defaults (a pass
+a minute), 16 minutes behind 760 live jobs and 101 minutes behind 5000, and a larger batch shortens
+it. A row whose job was lost after the walk had passed it waits for the next walk, which also takes
+in the rows that became old enough meanwhile. A completed job settles the row with the `dispatched`
+mark and no second delivery. A job that failed with no live copy is not replayed: the row goes `failed` with a
+dead-letter row guaranteed as above, so none is written while a copy can still deliver. A job that
+is gone (Redis restarted without its data, failed over to a replica that was behind, evicted it, or
+an operator removed it in the queue dashboard) is added again from the row under the original id,
+and the row stays `pending` with one more attempt counted: a delivery whose job keeps vanishing is
+dead-lettered after `INGRESS_RECONCILE_MAX_ATTEMPTS` replays. While Redis cannot be asked the sweep
+replays nothing, because the job may be alive, and waits for the next pass. A `pending` row found
+without a payload (only possible for imported/corrupt history: payloads are retired only once a
+delivery settles) is excluded from the sweep and never replayed
+empty; nothing logs it, and it stays `pending` until `INGRESS_DEDUP_RETENTION_DAYS` prunes it. A
+`pending` row whose stored payload does not parse (again only imported or hand-edited history) is
+logged as `ingress_reconcile_row_unreadable` and left untouched: the sweep sets it aside for an hour
+(it remembers up to 1000 such rows, and a restart forgets them) and the retention hand-off skips it
+for the rest of its run. The sweep goes on past them however many there are, so they never hold back
+the healthy stranded rows behind them, but past the 1000 it remembers it reads, and logs, the others
+again on every walk. The retention hand-off stops after ten batches of rows it could not settle, so
+with more than about a thousand of them it does not dead-letter the healthy rows behind them until
+the unreadable rows are repaired or deleted in the database.
+
+**The queue's Redis.** An acknowledged delivery is not held by Redis alone: its row keeps the payload
+until the delivery settles, so the reconciler can add a job that Redis lost. That is a repair, not
+exactly-once delivery. A second delivery follows when a job completed but its row write was lost and
+the completed job left Redis (`removeOnComplete` keeps one for an hour or the last 1000) before the
+sweep saw it, and a job removed in the queue dashboard is added again until the replay budget is
+spent. A Redis you run yourself should keep its keys: `maxmemory-policy noeviction`, and persistence
+(`appendonly yes`), so a restart does not begin with an empty queue; the bundled container and
+`docker-compose.yml` set both, plus a `maxmemory` of half the container's memory limit, so a full Redis
+refuses new jobs (and the gateway dispatches inline) instead of being OOM-killed. BullMQ applies the `removeOnComplete` and `removeOnFail` ages only when another job finishes, which a full Redis never lets happen, so the
+gateway also removes finished jobs past their age every five minutes. With the queue off, the reconciler cannot ask Redis about a job, so it replays a
+`pending` row inline whatever Redis still holds, and a job left in `ingress-queue` runs again when the queue is
+turned back on: a second delivery of the same event. Before turning the queue off, wait until `ingress-queue` has
+no waiting, delayed or active jobs (the commands are in [14](./14-migration-guide.md), BullMQ Migration). A
+redrive takes its dead letter (`claimedAt`), and marks the delivery's pending event dispatched, before it dispatches
+the replay, and retires the row once the replay is queued or delivered; a replay that fails puts both back. The
+reconciler does not replay the marked event and another redrive leaves a taken row alone, so neither sends the
+delivery again while the redrive runs. A redrive that finds the row taken leaves the event as it is: held by the
+redrive that took it, which hands it back if its replay fails, or, when a reconciler replay retired the row, pending,
+so the reconciler replays it again if its own replay job is lost. A take that
+is never settled is taken again by a redrive once it is five
+minutes old, and the row counts in `remaining` until then: its node stopped before or during the dispatch, or the
+database refused the write that puts back a failed replay (logged as `ingress_redrive_put_back_failed` with both ids)
+or that retires one that went out (`ingress_redrive_retire_failed`). The handler can then receive the delivery twice
+(`ingress_redrive_claim_expired` is logged when it is taken again), under the same `req.deliveryId` it keys its side
+effects on. A replay job that Redis then loses is not found by the reconciler: the dead-letter row keeps its payload
+until `INGRESS_RETENTION_DAYS` prunes it, so reset `redriven` on the row or send the delivery again.
 
 **Plugin restore window.** The gateway opens its port before a slow plugin restore has finished (see
 [19](./19-plugin-architecture.md), Restore on boot), so a delivery can arrive for a plugin that has no
@@ -345,7 +423,8 @@ and, with no worker to run it, files a dead letter that an operator can redrive.
 Table growth is bounded by construction rather than by operator hygiene: the per-instance ingress
 throttle caps the row-creation rate, dispatched rows slim to a marker + hash, and the two retention
 windows prune what remains — `INGRESS_DEDUP_RETENTION_DAYS` (default 7) for the dedup oracle and
-`INGRESS_RETENTION_DAYS` (default 90, `<= 0` disables) for the DLQ. A `pending` row that still
+`INGRESS_RETENTION_DAYS` (default 90, `<= 0` disables) for the DLQ and for conversation mappings whose
+session or instance was deleted, or whose plugin was taken off the session. A `pending` row that still
 carries its payload is settled before the age prune deletes it: the prune first writes its
 dead-letter row (unless an open one exists) and marks it `failed`. A delivery stranded across
 downtime longer than the dedup window, or held by an instance disabled for that long, is therefore
@@ -356,10 +435,10 @@ row), and a row whose instance or bound session was deleted is dropped, since re
 deleted instance and a session delete purges its dead letters. A delivery whose completed job was
 already removed from the queue, or whose job lookup failed while Redis was down (or, for a Redis
 slow to start at boot, not yet connected within that first-connect wait), is dead-lettered anyway and
-may already have been delivered: check before redriving it. The check that avoids a second open
-dead-letter row for one delivery reads before it writes, so two nodes pruning the same row at the same
-moment (replicas started together) can leave two, and redriving both delivers it twice. A dead-letter
-row the prune writes takes
+may already have been delivered: check before redriving it. The partial unique index
+`UQ_integration_delivery_failures_open_delivery` prevents duplicate open unclaimed dead-letter rows for
+the same delivery across concurrent replicas: a colliding write refreshes the existing open row's attempt
+count and error instead of leaving two rows. A dead-letter row the prune writes takes
 its conversation id from the plugin's current manifest route, as the live path does, so a row whose
 plugin package or route is gone, whose route declares no `conversationId` pointer, or whose pointer
 does not resolve in that delivery carries none and its redrive takes the per-instance lane. There is

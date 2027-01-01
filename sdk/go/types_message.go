@@ -12,6 +12,29 @@ type MessageResponse struct {
 	Timestamp int64  `json:"timestamp"`
 }
 
+// AlbumItem is one photo of a SendAlbumRequest: URL or Base64, which needs Mimetype (an image type).
+type AlbumItem struct {
+	URL      string `json:"url,omitempty"`
+	Base64   string `json:"base64,omitempty"`
+	Mimetype string `json:"mimetype,omitempty"`
+	Filename string `json:"filename,omitempty"`
+	Caption  string `json:"caption,omitempty"`
+}
+
+// SendAlbumRequest sends 2 to 30 photos as one album, in order.
+type SendAlbumRequest struct {
+	ChatID string      `json:"chatId"`
+	Items  []AlbumItem `json:"items"`
+}
+
+// AlbumResponse is the answer of SendAlbum.
+type AlbumResponse struct {
+	// AlbumID is the album's id, which every photo of it carries as album.id.
+	AlbumID string `json:"albumId"`
+	// Messages holds one entry per photo, in the order of the request.
+	Messages []MessageResponse `json:"messages"`
+}
+
 // SendTextRequest sends a plain text message.
 type SendTextRequest struct {
 	ChatID string `json:"chatId"`
@@ -21,7 +44,9 @@ type SendTextRequest struct {
 	Mentions []string `json:"mentions,omitempty"`
 	// LinkPreview controls the URL preview. False suppresses it on both engines. Otherwise the
 	// engines differ: whatsapp-web.js builds one in-page by default, while on Baileys a preview is
-	// OPT-IN — it needs true, because generating one is a blocking outbound fetch per URL.
+	// OPT-IN — it needs true, because generating one is a blocking outbound fetch of the
+	// first URL in the text. Unset, the session's linkPreview config applies when one is set (OpenWA
+	// 0.30.3 or later).
 	LinkPreview *bool `json:"linkPreview,omitempty"`
 	// CustomLinkPreview attaches a preview you supply instead of one fetched from the URL. The page is
 	// not fetched, so it works even for a URL the gateway cannot reach. Baileys only — whatsapp-web.js
@@ -296,25 +321,33 @@ type MessageLocation struct {
 // ChatHistoryMessage is a message read live from WhatsApp by Messages.History —
 // the richer engine payload, differently shaped from MessageRecord.
 type ChatHistoryMessage struct {
-	ID                string          `json:"id"`
-	From              string          `json:"from"`
-	To                string          `json:"to"`
-	ChatID            string          `json:"chatId"`
-	Body              string          `json:"body"`
-	Type              MessageType     `json:"type"`
-	Timestamp         int64           `json:"timestamp"`
-	FromMe            bool            `json:"fromMe"`
-	IsGroup           bool            `json:"isGroup"`
-	IsStatusBroadcast bool            `json:"isStatusBroadcast,omitempty"`
-	Kind              ChatKind        `json:"kind"`
-	EphemeralDuration int             `json:"ephemeralDuration,omitempty"`
-	Author            string          `json:"author,omitempty"`
-	MentionedIDs      []string        `json:"mentionedIds,omitempty"`
-	Call              *MessageCall    `json:"call,omitempty"`
-	IsLidSender       bool            `json:"isLidSender,omitempty"`
-	SenderPhone       *string         `json:"senderPhone,omitempty"`
-	Contact           *MessageContact `json:"contact,omitempty"`
-	BackgroundColor   string          `json:"backgroundColor,omitempty"`
+	ID                string      `json:"id"`
+	From              string      `json:"from"`
+	To                string      `json:"to"`
+	ChatID            string      `json:"chatId"`
+	Body              string      `json:"body"`
+	Type              MessageType `json:"type"`
+	Timestamp         int64       `json:"timestamp"`
+	FromMe            bool        `json:"fromMe"`
+	IsGroup           bool        `json:"isGroup"`
+	IsStatusBroadcast bool        `json:"isStatusBroadcast,omitempty"`
+	Kind              ChatKind    `json:"kind"`
+	EphemeralDuration int         `json:"ephemeralDuration,omitempty"`
+	// IsForwarded and ForwardingScore: the score is a sender-written unsigned 32-bit value, held as
+	// 64-bit so it cannot overflow.
+	IsForwarded     bool  `json:"isForwarded,omitempty"`
+	ForwardingScore int64 `json:"forwardingScore,omitempty"`
+	// IsAIGenerated is true when WhatsApp marks the message as written by a business's AI agent.
+	IsAIGenerated bool `json:"isAiGenerated,omitempty"`
+	// HDCopyOf is the id of the message a copy sent beside a photo or video (in HD, for instance) copies.
+	HDCopyOf        string          `json:"hdCopyOf,omitempty"`
+	Author          string          `json:"author,omitempty"`
+	MentionedIDs    []string        `json:"mentionedIds,omitempty"`
+	Call            *MessageCall    `json:"call,omitempty"`
+	IsLidSender     bool            `json:"isLidSender,omitempty"`
+	SenderPhone     *string         `json:"senderPhone,omitempty"`
+	Contact         *MessageContact `json:"contact,omitempty"`
+	BackgroundColor string          `json:"backgroundColor,omitempty"`
 	// Pointer because font index 0 is a real style, so a value type could not tell it from absent.
 	// Matches StatusRecord.Font, which carries the same wire field.
 	Font          *int              `json:"font,omitempty"`
@@ -405,6 +438,19 @@ type MessageReceiptsResponse struct {
 	PlayedRemaining   *int                        `json:"playedRemaining,omitempty"`
 }
 
+// StoreMessageMediaResponse is the stored file of a message, as StoreMedia
+// answers it.
+type StoreMessageMediaResponse struct {
+	Mimetype string `json:"mimetype"`
+	// SizeBytes is 0 for a file stored already when the storage does not tell
+	// its size.
+	SizeBytes int64  `json:"sizeBytes,omitempty"`
+	Filename  string `json:"filename,omitempty"`
+	// Fetched is true when the file was fetched from WhatsApp now, false when
+	// it was stored already.
+	Fetched bool `json:"fetched"`
+}
+
 // BulkMediaContent is a per-item media block for a bulk send. It mirrors the
 // server's BulkMediaDto whitelist (url/base64/mimetype/filename/ptt) exactly. It
 // deliberately omits chatId (the parent BulkMessageItem carries it) and caption
@@ -470,6 +516,14 @@ type BulkMessageResponse struct {
 type BatchError struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	// Reason is, with Code "SEND_PACING_LIMITED", the rule that refused the send.
+	Reason string `json:"reason,omitempty"`
+	// RetryAfterSeconds is, with Code "SEND_PACING_LIMITED", how long to wait,
+	// counted from when this message was refused.
+	RetryAfterSeconds *int `json:"retryAfterSeconds,omitempty"`
+	// OutcomeUnknown is, with Code "SEND_FAILED", true when the message may have
+	// gone out all the same: check the chat before sending to this recipient again.
+	OutcomeUnknown bool `json:"outcomeUnknown,omitempty"`
 }
 
 // BatchMessageStatus is one recipient's send outcome inside a batch.
@@ -612,8 +666,8 @@ type UnpinMessageRequest struct {
 	MessageID string `json:"messageId"`
 }
 
-// StarMessageRequest stars or unstars a message. Best-effort on whatsapp-web.js,
-// which silently ignores a message it will not star.
+// StarMessageRequest stars or unstars a message. whatsapp-web.js answers 403 for a
+// message it will not star (older gateways ignored it silently).
 type StarMessageRequest struct {
 	ChatID    string `json:"chatId"`
 	MessageID string `json:"messageId"`

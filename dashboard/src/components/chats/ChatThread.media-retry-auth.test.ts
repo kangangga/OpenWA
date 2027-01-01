@@ -4,7 +4,7 @@
 import '../../test-helpers/register-hooks.ts';
 import { test, before, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { createElement, createRef } from 'react';
+import { createElement, createRef, type ComponentProps } from 'react';
 import type { Chat } from '../../services/api.ts';
 import type { ChatMessageView } from '../../utils/chatMessages.ts';
 import { loadArchivedMedia } from '../../utils/archivedMediaLoad.ts';
@@ -13,6 +13,7 @@ type RTL = typeof import('@testing-library/react');
 
 let rtl: RTL;
 let ChatThread: typeof import('./ChatThread.tsx').default;
+let useMediaFetches: typeof import('../../hooks/useChatMessageActions.ts').useMediaFetches;
 let RoleProvider: typeof import('../RoleProvider.tsx').RoleProvider;
 
 before(async () => {
@@ -23,12 +24,13 @@ before(async () => {
   rtl = await import('@testing-library/react');
   ({ RoleProvider } = await import('../RoleProvider.tsx'));
   ({ default: ChatThread } = await import('./ChatThread.tsx'));
+  ({ useMediaFetches } = await import('../../hooks/useChatMessageActions.ts'));
 });
 
 afterEach(() => {
   rtl.cleanup();
   window.sessionStorage.removeItem('openwa_user_role');
-  window.sessionStorage.removeItem('openwa_api_key');
+  window.sessionStorage.removeItem('openwa_api_key_id');
 });
 
 const CHAT: Chat = {
@@ -64,6 +66,12 @@ const poolFull = (): Response =>
     headers: { 'Content-Type': 'application/json', 'Retry-After': '1' },
   });
 
+/** The thread, and what the page keeps for it: what the presses on its files came to. */
+function ThreadOnPage(props: ComponentProps<typeof ChatThread>) {
+  const { mediaFetchOf, noteMediaFetch } = useMediaFetches('s1', props.activeChat.id);
+  return createElement(ChatThread, { mediaFetchOf, onMediaFetch: noteMediaFetch, ...props });
+}
+
 function renderDocumentThread(): { container: HTMLElement } {
   window.sessionStorage.setItem('openwa_user_role', 'operator');
   const noop = () => {};
@@ -72,7 +80,7 @@ function renderDocumentThread(): { container: HTMLElement } {
     createElement(
       RoleProvider,
       null,
-      createElement(ChatThread, {
+      createElement(ThreadOnPage, {
         sessionId: 's1',
         activeChat: CHAT,
         messages: [OMITTED_DOCUMENT],
@@ -95,12 +103,12 @@ function renderDocumentThread(): { container: HTMLElement } {
 }
 
 test('a media download waiting to retry after 503 does not send a second request after sign-out or key change', async () => {
-  window.sessionStorage.setItem('openwa_api_key', 'key-a');
+  window.sessionStorage.setItem('openwa_api_key_id', 'key-a');
   const fetchOriginal = globalThis.fetch;
   const sentKeys: Array<string | null> = [];
   globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
-    const headers = new Headers(init?.headers);
-    sentKeys.push(headers.get('X-API-Key'));
+    assert.equal(init?.credentials, 'include');
+    sentKeys.push(window.sessionStorage.getItem('openwa_api_key_id'));
     return Promise.resolve(sentKeys.length === 1 ? poolFull() : new Response(new Blob(['x']), { status: 200 }));
   }) as typeof fetch;
 
@@ -113,11 +121,11 @@ test('a media download waiting to retry after 503 does not send a second request
     await rtl.waitFor(() => assert.equal(sentKeys.length, 1));
     assert.equal(sentKeys[0], 'key-a');
 
-    // Replace the API key while the 1-second Retry-After backoff is still waiting.
-    window.sessionStorage.setItem('openwa_api_key', 'key-b');
+    // Replace the session actor while the 1-second Retry-After backoff is still waiting.
+    window.sessionStorage.setItem('openwa_api_key_id', 'key-b');
     await new Promise(resolve => setTimeout(resolve, 1_250));
 
-    assert.deepEqual(sentKeys, ['key-a'], `retry fired after key change with headers: ${JSON.stringify(sentKeys)}`);
+    assert.deepEqual(sentKeys, ['key-a'], `retry fired after key change with actors: ${JSON.stringify(sentKeys)}`);
     assert.equal(
       container.querySelector('[data-wa-message-id="wamid.big"]')?.textContent?.includes('Media unavailable') ?? false,
       false,
@@ -129,14 +137,14 @@ test('a media download waiting to retry after 503 does not send a second request
 });
 
 test('loadArchivedMedia stops retrying after 429 or 503 when the API key changes during backoff', async () => {
-  window.sessionStorage.setItem('openwa_api_key', 'key-a');
+  window.sessionStorage.setItem('openwa_api_key_id', 'key-a');
   let calls = 0;
   await assert.rejects(
     loadArchivedMedia(
       new AbortController().signal,
       async () => {
         calls += 1;
-        window.sessionStorage.setItem('openwa_api_key', 'key-b');
+        window.sessionStorage.setItem('openwa_api_key_id', 'key-b');
         throw Object.assign(new Error('HTTP 429'), { status: 429 });
       },
       10,

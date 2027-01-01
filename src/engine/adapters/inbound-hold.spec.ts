@@ -2,9 +2,9 @@ import { EventEmitter } from 'events';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { WAState, type Message as WwebjsMessage } from 'whatsapp-web.js';
-import type { Repository } from 'typeorm';
+import { FindOperator, type Repository } from 'typeorm';
 import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
-import { BaileysEvents, type BaileysEventsHost } from './baileys-events';
+import { BaileysEvents, type BaileysEventsHost, type GroupMember } from './baileys-events';
 import { WhatsAppWebJsAdapter } from './whatsapp-web-js.adapter';
 import { plannedInboundDownload } from './wwebjs-messaging';
 import type { WwebjsLifecycle } from './wwebjs-lifecycle';
@@ -21,6 +21,7 @@ import type { HookManager } from '../../core/hooks';
 import type { StatusStoreService } from '../../modules/status-store/status-store.service';
 import type { SessionLidResolver } from '../../modules/session/session-lid-resolver.service';
 import type { EngineEventCallbacks, IncomingMessage, IWhatsAppEngine } from '../interfaces/whatsapp-engine.interface';
+import { waitUntil } from '../../../test/helpers/wait-until';
 
 /**
  * Both engines against the real projector, as PostgreSQL wires them: each inbound message is admitted
@@ -42,26 +43,41 @@ const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(r
  */
 function heldProjector(options: { unique?: boolean; sqlite?: boolean } = {}) {
   const rows: Row[] = [];
+  // The compare-in-write conditions a write puts on the text and the type, which the table holds it to.
+  const holds = (value: unknown, condition: unknown): boolean => {
+    if (!(condition instanceof FindOperator)) return condition === undefined || value === condition;
+    const operand: unknown = condition.value;
+    if (condition.type === 'not') return !holds(value, operand);
+    if (condition.type === 'isNull') return value == null;
+    if (condition.type === 'or') return (operand as unknown[]).some(c => holds(value, c));
+    return true;
+  };
+  // A row is found by its key when a write names one, else by the message id. None was written by a request for its
+  // file, which is what a condition on `engineRef` asks for here.
+  const keyed = (r: Row, where: Row): boolean =>
+    where.engineRef === undefined &&
+    (where.id !== undefined ? r.id === where.id : r.waMessageId === where.waMessageId) &&
+    holds(r.body, where.body) &&
+    holds(r.type, where.type);
   const hookStarts: string[] = [];
   const hookedBodies: Record<string, string> = {};
   const stalls = new Map<string, Promise<void>>();
   const repo = {
     manager: { connection: { options: { type: options.sqlite ? 'better-sqlite3' : 'postgres' } } },
     find: jest.fn().mockResolvedValue([]),
-    findOne: jest.fn(({ where }: { where: Row }) =>
-      Promise.resolve(rows.find(r => r.waMessageId === where.waMessageId) ?? null),
-    ),
+    findOne: jest.fn(({ where }: { where: Row }) => Promise.resolve(rows.find(r => keyed(r, where)) ?? null)),
     create: jest.fn((x: Row) => ({ ...x })),
     insert: jest.fn(async (row: Row) => {
       await stalls.get(String(row.waMessageId));
       if (options.unique && rows.some(r => r.waMessageId === row.waMessageId)) {
         throw Object.assign(new Error('UNIQUE constraint failed'), { code: 'SQLITE_CONSTRAINT_UNIQUE' });
       }
-      rows.push({ ...row });
+      // Stored with its key, as the table gives it one.
+      rows.push({ id: `pk-${String(row.waMessageId)}`, ...row });
       return { identifiers: [{ id: `pk-${String(row.waMessageId)}` }], generatedMaps: [] };
     }),
     update: jest.fn((where: Row, patch: Row) => {
-      const hit = rows.filter(r => r.waMessageId === where.waMessageId);
+      const hit = rows.filter(r => keyed(r, where));
       for (const r of hit) Object.assign(r, patch);
       return Promise.resolve({ affected: hit.length });
     }),
@@ -82,6 +98,7 @@ function heldProjector(options: { unique?: boolean; sqlite?: boolean } = {}) {
       ingested.push(status.id);
       return Promise.resolve({ row: status, created: false });
     }),
+    removeRevoked: jest.fn().mockResolvedValue(false),
   };
   const gateway = new Proxy({}, { get: () => jest.fn() });
   const engines = new EngineRegistry();
@@ -132,6 +149,10 @@ function heldProjector(options: { unique?: boolean; sqlite?: boolean } = {}) {
     stall,
     announced,
     announcedAs,
+    dispatched: () =>
+      (webhookService.dispatch.mock.calls as Array<[string, string, { body?: string }]>).map(([, event, { body }]) =>
+        `${event.replace('message.', '')} ${body ?? ''}`.trim(),
+      ),
     ingested,
     inserted: () => rows.map(r => r.waMessageId),
   };
@@ -147,8 +168,10 @@ describe('Baileys inbound messages held for storage', () => {
   const unwrap = (content: Row | null | undefined): Row | undefined => {
     let current = content ?? undefined;
     for (let i = 0; i < 5 && current; i++) {
-      const inner = (current.ephemeralMessage ?? current.viewOnceMessage ?? current.documentWithCaptionMessage) as
-        { message?: Row } | undefined;
+      const inner = (current.ephemeralMessage ??
+        current.viewOnceMessage ??
+        current.documentWithCaptionMessage ??
+        current.associatedChildMessage) as { message?: Row } | undefined;
       if (!inner) break;
       current = inner.message;
     }
@@ -157,6 +180,7 @@ describe('Baileys inbound messages held for storage', () => {
   const lib = {
     normalizeMessageContent: unwrap,
     extractMessageContent: unwrap,
+    isRealMessage: ({ message }: { message?: Row }) => !message?.protocolMessage && !message?.reactionMessage,
     getContentType: (content: Row | undefined) =>
       Object.keys(content ?? {}).find(k => k === 'conversation' || k.endsWith('Message')),
     downloadMediaMessage,
@@ -196,7 +220,7 @@ describe('Baileys inbound messages held for storage', () => {
     };
   };
 
-  const build = (concurrency: number, callbacks?: EngineEventCallbacks, store?: ReturnType<typeof memoryStore>) => {
+  const build = (concurrency: number, callbacks?: EngineEventCallbacks, store?: Partial<BaileysEventsHost>) => {
     const emitted: string[] = [];
     const recordKeyLidMappings = jest.fn();
     const host = {
@@ -245,6 +269,10 @@ describe('Baileys inbound messages held for storage', () => {
     messageTimestamp: 1_700_000_000,
     message: { conversation: `text ${id}` },
   });
+  const hevcCopy = {
+    associatedChildMessage: { message: { videoMessage: { fileLength: 3 } } },
+    messageContextInfo: { messageAssociation: { associationType: 19, parentMessageKey: { id: 'STANDARD' } } },
+  };
   const upsert = (events: BaileysEvents, ...messages: WAMessage[]) =>
     events.handleMessagesUpsert({ messages, type: 'notify' });
 
@@ -313,7 +341,7 @@ describe('Baileys inbound messages held for storage', () => {
       const { events } = build(k, { ...h.callbacks, onMessage: (m, t) => (seen.push(m), onMessage(m, t)) });
       await fillRoom(h, events);
       upsert(events, media('LATE', 'late@s.whatsapp.net', { fileLength: 7 }));
-      await sleep(80);
+      await waitUntil(() => seen.some(m => m.id === 'LATE'), 4_000);
       await flush();
 
       expect(downloadMediaMessage).toHaveBeenCalledTimes(k);
@@ -405,6 +433,291 @@ describe('Baileys inbound messages held for storage', () => {
     expect(h.inserted()).toEqual(['GONE', 'NEXT']);
     expect(h.rows[0]).toEqual(expect.objectContaining({ body: '', type: 'revoked' }));
     expect(h.announced()).toEqual(['NEXT']);
+  });
+
+  describe("a group delete a member sends of another member's message", () => {
+    const GROUP = '1@g.us';
+    const ALICE = '628111@s.whatsapp.net';
+    const BOB = '628333@s.whatsapp.net';
+    const members = (bobIsAdmin: boolean): GroupMember[] => [
+      { ids: [ALICE], admin: false },
+      { ids: [BOB], admin: bobIsAdmin },
+    ];
+    const photoBy = (author: string): WAMessage => ({
+      key: { id: 'GONE', remoteJid: GROUP, fromMe: false, participant: author },
+      messageTimestamp: 1_700_000_000,
+      message: { imageMessage: { mimetype: 'image/jpeg', fileLength: 3, caption: 'secret caption' } },
+    });
+    const deleteBy = (sender: string, target: WAMessage['key']): WAMessage => ({
+      key: { id: 'REV', remoteJid: GROUP, fromMe: false, participant: sender },
+      messageTimestamp: 1_700_000_001,
+      message: { protocolMessage: { type: 0, key: { id: 'GONE', remoteJid: GROUP, ...target } } },
+    });
+
+    /** Alice's photo is still downloading when `sender` deletes it; `afterDownload` runs once the download ended. */
+    const deleteWhileDownloading = async (
+      sender: string,
+      target: WAMessage['key'],
+      roster: Pick<BaileysEventsHost, 'readGroupMembers' | 'peekGroupMembers'>,
+      afterDownload?: () => void,
+      author = ALICE,
+      beforeDelete?: (copies: Map<string, WAMessage>) => void,
+    ) => {
+      process.env.INBOUND_MEDIA_CONCURRENCY = '1';
+      const h = heldProjector();
+      const actors: unknown[] = [];
+      const store = memoryStore();
+      const { events } = build(
+        4,
+        {
+          ...h.callbacks,
+          onMessageRevoked: (message, actor) => {
+            actors.push(actor);
+            h.callbacks.onMessageRevoked?.(message, actor);
+          },
+        },
+        { ...store, ...roster },
+      );
+      const pending = deferred<ReturnType<typeof stream>>();
+      downloadMediaMessage.mockImplementationOnce(() => pending.promise);
+      upsert(events, photoBy(author));
+      await flush();
+      beforeDelete?.(store.copies);
+      upsert(events, deleteBy(sender, target));
+      await flush();
+      pending.resolve(stream());
+      await flush();
+      afterDownload?.();
+      await flush();
+      await sleep(20);
+      return {
+        actors,
+        copy: store.copies.get('GONE')?.message,
+        rows: h.rows.map(row => [row.waMessageId, row.type, row.body]),
+        received: h.announcedAs('message.received').map(row => ({ id: row.id, body: row.body })),
+        revoked: h.announcedAs('message.revoked').map(row => row.id),
+      };
+    };
+
+    // As when no roster is read: the row is kept, cleared, and nothing of the photo is announced.
+    const suppressed = { rows: [['GONE', 'revoked', '']], received: [], revoked: ['GONE'] };
+    const bobOverAlice = { fromMe: false, participant: ALICE };
+
+    const slowAnswer = () => {
+      const answer = deferred<GroupMember[]>();
+      return { read: jest.fn(() => answer.promise), settle: () => answer.resolve(members(true)) };
+    };
+    const lateFailure = () => {
+      let fail!: (error: Error) => void;
+      const answer = new Promise<GroupMember[]>((_resolve, reject) => (fail = reject));
+      answer.catch(() => undefined); // nothing is meant to ask for it
+      return { read: jest.fn(() => answer), settle: () => fail(new Error('no answer')) };
+    };
+
+    it.each([
+      ['a query would answer late', slowAnswer],
+      ['a query would fail late', lateFailure],
+    ])('is stored cleared and unannounced when no roster is cached and %s', async (_case, query) => {
+      const { read, settle } = query();
+
+      const seen = await deleteWhileDownloading(
+        BOB,
+        bobOverAlice,
+        { readGroupMembers: read, peekGroupMembers: () => null },
+        settle,
+      );
+
+      expect(seen).toMatchObject(suppressed);
+      expect(seen.actors).toEqual([{ fromMe: false, participant: BOB, admin: undefined }]);
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it('is stored cleared and unannounced when a copy of the same photo is already stored and no roster is cached', async () => {
+      const read = jest.fn(() => Promise.resolve(members(false)));
+
+      const seen = await deleteWhileDownloading(
+        BOB,
+        bobOverAlice,
+        { readGroupMembers: read, peekGroupMembers: () => null },
+        undefined,
+        ALICE,
+        copies => copies.set('GONE', photoBy(ALICE)),
+      );
+
+      expect(seen).toMatchObject(suppressed);
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it('is stored cleared and unannounced when the engine reads no roster', async () => {
+      const seen = await deleteWhileDownloading(BOB, bobOverAlice, {});
+
+      expect(seen).toMatchObject(suppressed);
+    });
+
+    it('is stored cleared and unannounced when the cached roster shows an admin, and says so', async () => {
+      const read = jest.fn(() => Promise.resolve(members(false)));
+
+      const seen = await deleteWhileDownloading(BOB, bobOverAlice, {
+        readGroupMembers: read,
+        peekGroupMembers: () => members(true),
+      });
+
+      expect(seen).toMatchObject(suppressed);
+      expect(seen.actors).toEqual([{ fromMe: false, participant: BOB, admin: true }]);
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it('is refused, and the photo announced with its caption, when the cached roster shows a member', async () => {
+      const read = jest.fn(() => Promise.resolve(members(true)));
+
+      const seen = await deleteWhileDownloading(BOB, bobOverAlice, {
+        readGroupMembers: read,
+        peekGroupMembers: () => members(false),
+      });
+
+      expect(seen.received).toEqual([{ id: 'GONE', body: 'secret caption' }]);
+      expect(seen.rows).toEqual([['GONE', 'image', 'secret caption']]);
+      expect(seen.revoked).toEqual([]);
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it('is stored cleared and unannounced when a member deletes their own photo, and tells the session the roster says no admin', async () => {
+      const read = jest.fn(() => Promise.resolve(members(true)));
+      const peek = jest.fn(() => members(false));
+
+      const seen = await deleteWhileDownloading(
+        ALICE,
+        { fromMe: true },
+        { readGroupMembers: read, peekGroupMembers: peek },
+      );
+
+      expect(seen).toMatchObject(suppressed);
+      expect(seen.actors).toEqual([{ fromMe: false, participant: ALICE, admin: false }]);
+      expect(read).not.toHaveBeenCalled();
+      expect(peek).toHaveBeenCalledTimes(1);
+    });
+
+    it('is stored cleared and unannounced when the sender is the author named in an id that cannot be compared', async () => {
+      const phone = '628111@c.us';
+      const lid = '900111@lid';
+
+      const seen = await deleteWhileDownloading(
+        lid,
+        { fromMe: false, participant: phone },
+        { peekGroupMembers: () => [{ ids: [phone, lid], admin: false }] },
+        undefined,
+        phone,
+      );
+
+      expect(seen).toMatchObject(suppressed);
+      expect(seen.copy).toBeNull();
+      expect(seen.actors).toEqual([{ fromMe: false, participant: lid, admin: false }]);
+    });
+
+    it.each([
+      ['no roster is cached', true],
+      ['the engine reads no roster', false],
+    ])(
+      'is stored cleared and unannounced when it is handed on, its row not written yet, and %s',
+      async (_case, reads) => {
+        const h = heldProjector();
+        const releaseInsert = h.stall('GONE');
+        const answer = deferred<GroupMember[]>();
+        const read = jest.fn(() => answer.promise);
+        const roster = reads ? { readGroupMembers: read, peekGroupMembers: () => null } : {};
+        const { events } = build(4, h.callbacks, { ...memoryStore(), ...roster });
+        upsert(events, photoBy(ALICE));
+        await flush();
+        expect(h.hookStarts).toContain('GONE');
+        expect(h.rows).toEqual([]);
+
+        upsert(events, deleteBy(BOB, bobOverAlice));
+        await flush();
+        releaseInsert();
+        await flush();
+        answer.resolve(members(true));
+        await flush();
+        await sleep(20);
+
+        expect(h.rows.map(row => [row.waMessageId, row.type, row.body])).toEqual(suppressed.rows);
+        expect(h.announcedAs('message.received')).toEqual([]);
+        expect(h.announcedAs('message.revoked').map(row => row.id)).toEqual(['GONE']);
+        expect(read).not.toHaveBeenCalled();
+      },
+    );
+
+    // The sender's own message under the id sits beside the other member's, and reads as theirs: the roster
+    // still decides whether the delete may touch what the other member wrote.
+    describe('named under an id another member holds', () => {
+      const textBy = (author: string): WAMessage => ({
+        key: { id: 'GONE', remoteJid: GROUP, fromMe: false, participant: author },
+        messageTimestamp: 1_700_000_000,
+        message: { conversation: 'secret text' },
+      });
+      const kept = [['GONE', 'text', 'secret text']];
+
+      // His message under the id is stopped as a repeat of the stored one and carries nothing out, so the stored
+      // message is judged as any settled one is: by one awaited read, which a cold cache answers with a query.
+      it.each([
+        ['a roster is cached', () => members(false)],
+        ['no roster is cached', () => null],
+      ])(
+        'leaves a stored message and its row when a member who is no admin sends one under its id and deletes it, and %s',
+        async (_case, cached) => {
+          const h = heldProjector();
+          const store = memoryStore();
+          const read = jest.fn(() => Promise.resolve(members(false)));
+          const peek = jest.fn(cached);
+          const { events } = build(4, h.callbacks, { ...store, readGroupMembers: read, peekGroupMembers: peek });
+          upsert(events, textBy(ALICE));
+          await flush();
+          expect(h.rows.map(row => [row.waMessageId, row.type, row.body])).toEqual(kept);
+
+          // As Baileys hands over a catch-up flush: his message under that id, and his delete of it, in one batch.
+          upsert(events, textBy(BOB), deleteBy(BOB, bobOverAlice));
+          await flush();
+          await sleep(20);
+
+          expect(store.copies.get('GONE')?.message).toEqual({ conversation: 'secret text' });
+          expect(h.rows.map(row => [row.waMessageId, row.type, row.body])).toEqual(kept);
+          expect(h.announced()).toEqual(['GONE']);
+          expect(h.announcedAs('message.revoked')).toEqual([]);
+          expect(read).toHaveBeenCalledTimes(1);
+          expect(peek).not.toHaveBeenCalled();
+        },
+      );
+
+      it('leaves the row only the table holds when a member who is no admin deletes it while his message under its id is held', async () => {
+        const h = heldProjector({ unique: true });
+        h.rows.push({
+          waMessageId: 'GONE',
+          chatId: GROUP,
+          direction: 'incoming',
+          author: ALICE,
+          type: 'text',
+          body: 'secret text',
+        });
+        const releaseInsert = h.stall('GONE');
+        const read = jest.fn(() => Promise.resolve(members(true)));
+        const { events } = build(4, h.callbacks, {
+          ...memoryStore(),
+          readGroupMembers: read,
+          peekGroupMembers: () => members(false),
+        });
+
+        upsert(events, textBy(BOB));
+        await flush();
+        upsert(events, deleteBy(BOB, bobOverAlice));
+        await flush();
+        releaseInsert();
+        await flush();
+        await sleep(20);
+
+        expect(h.rows).toEqual([expect.objectContaining({ author: ALICE, type: 'text', body: 'secret text' })]);
+        expect(h.announcedAs('message.revoked')).toEqual([]);
+        expect(read).not.toHaveBeenCalled();
+      });
+    });
   });
 
   it('downloads nothing for media deleted for everyone while it waits for room, and stores it cleared', async () => {
@@ -644,6 +957,93 @@ describe('Baileys inbound messages held for storage', () => {
 
   // The session holds a change that reaches a message before its emit to the rule of the row it will
   // become, which needs the direction and the sender from the arrival on.
+  describe('a photo a stop cut short, delivered again or not, and what was made of it meanwhile', () => {
+    const chat = 'c@s.whatsapp.net';
+    const change = (id: string, protocolMessage: Row): WAMessage => ({
+      key: { id, remoteJid: chat, fromMe: false },
+      messageTimestamp: 1_700_000_500,
+      message: { protocolMessage: { key: { id: 'M', remoteJid: chat, fromMe: false }, ...protocolMessage } },
+    });
+    const arrivals: Record<string, WAMessage> = {
+      M: media('M', chat, { caption: 'old' }),
+      E: change('E', { type: 14, editedMessage: { conversation: 'new' } }),
+      D: change('D', { type: 0 }),
+    };
+
+    /** Lets the arrivals in one by one, `|` for a stop and the next start, then ends the download and hands back. */
+    const play = async (sqlite: boolean, steps: string) => {
+      const h = heldProjector({ sqlite, unique: true });
+      const store = memoryStore();
+      const engine = h.engines.get('s1')!;
+      const downloads: Array<() => void> = [];
+      downloadMediaMessage.mockImplementation(() => new Promise(end => downloads.push(() => end(stream()))));
+      const start = (): BaileysEvents => {
+        const { events } = build(4, h.callbacksFor(engine), {
+          ...store,
+          isMessageKept: id => h.projector.isMessageKept('s1', id),
+          isChangeKept: id => h.projector.isChangeKept('s1', id),
+          keepUnreadInbound: (msg, targetId, teardown) =>
+            h.projector.keepUnreadInbound('s1', {
+              messageId: msg.key.id!,
+              raw: JSON.stringify(msg),
+              targetId,
+              teardown: teardown || undefined,
+            }),
+          keepStoredChange: (messageId, changeId, { kind, ...rest }) =>
+            h.projector.keepStoredChange('s1', { messageId, changeId, kind, raw: JSON.stringify({ kind, ...rest }) }),
+        });
+        Object.assign(engine, {
+          redeliverInbound: (raw: string) => events.redeliverInbound(JSON.parse(raw) as WAMessage),
+          restoreStoredChange: (raw: string) =>
+            events.restoreStoredChange('M', JSON.parse(raw) as never).then(() => true),
+        });
+        return events;
+      };
+      const settle = async (): Promise<void> => {
+        await flush();
+        while (downloads.length) downloads.pop()!();
+        await flush();
+      };
+      let events = start();
+      for (const step of steps.split(' ')) {
+        if (step === '|') {
+          events.fenceStoredWrites();
+          await settle();
+          events = start();
+        } else upsert(events, arrivals[step]);
+        await flush();
+      }
+      await settle();
+      for (let pass = 0; pass < 2; pass++) {
+        const handedBack = h.projector.retryParkedChanges();
+        for (let i = 0; i < 4; i++) await settle();
+        await handedBack;
+      }
+      const row = h.rows.find(({ waMessageId }) => waMessageId === 'M');
+      return { told: h.dispatched(), row: row && [row.type, row.body], copy: store.copies.get('M')?.message };
+    };
+    const gone = { row: ['revoked', ''], copy: null };
+
+    it.each([true, false])('is told in order, and nothing of it once it was deleted (SQLite: %s)', async sqlite => {
+      await expect(play(sqlite, 'M | E')).resolves.toMatchObject({
+        told: ['received new', 'edited new'],
+        row: ['image', 'new'],
+      });
+      await expect(play(sqlite, 'M | D')).resolves.toEqual({ told: ['revoked'], ...gone });
+      await expect(play(sqlite, 'M D |')).resolves.toEqual({ told: ['revoked'] });
+      // WhatsApp delivers it again when the acknowledgement of the first delivery was lost.
+      await expect(play(sqlite, 'M | M E D')).resolves.toEqual({
+        told: ['received old', 'edited new', 'revoked'],
+        ...gone,
+      });
+      await expect(play(sqlite, 'M | M D |')).resolves.toEqual({ told: ['revoked'], ...gone });
+    });
+
+    it('tells nobody the text of an edit that is handed back after the delete', async () => {
+      await expect(play(true, 'M E D | M E D')).resolves.toEqual({ told: ['revoked', 'revoked'], copy: null });
+    });
+  });
+
   it('names whose message it is in the arrival, and the sender behind a group message', async () => {
     const h = heldProjector();
     const admitInbound = jest.fn(h.callbacks.admitInbound);
@@ -723,12 +1123,30 @@ describe('Baileys inbound messages held for storage', () => {
       },
       true,
     ],
+    [
+      'an image that merged with a fast-ratchet distribution before it',
+      {
+        ...media('A', 'c@s.whatsapp.net'),
+        message: { fastRatchetKeySenderKeyDistributionMessage: {}, imageMessage: { fileLength: 3 } },
+      },
+      true,
+    ],
+    [
+      'an image that merged with a fast-ratchet distribution after it',
+      {
+        ...media('A', 'c@s.whatsapp.net'),
+        message: { imageMessage: { fileLength: 3 }, fastRatchetKeySenderKeyDistributionMessage: {} },
+      },
+      true,
+    ],
     ['media declared over the cap', media('A', 'c@s.whatsapp.net', { fileLength: 60 * 1024 * 1024 }), false],
     [
       'the account own status post',
       { ...media('A', 'status@broadcast'), key: { id: 'A', remoteJid: 'status@broadcast', fromMe: true } },
       false,
     ],
+    ['the copy of a video in another encoding', { ...media('A', 'c@s.whatsapp.net'), message: hevcCopy }, true],
+    ['the copy of a status video in another encoding', { ...media('A', 'status@broadcast'), message: hevcCopy }, false],
     ['a protocol message', { ...text('A', 'c@s.whatsapp.net'), message: { protocolMessage: { type: 5 } } }, false],
     [
       'a reaction',
@@ -736,6 +1154,35 @@ describe('Baileys inbound messages held for storage', () => {
       false,
     ],
     ['a text', text('A', 'c@s.whatsapp.net'), false],
+    [
+      'a business message with a file in its header',
+      {
+        ...text('A', 'c@s.whatsapp.net'),
+        message: { interactiveMessage: { header: { documentMessage: { fileLength: 3 } }, body: { text: 'bill' } } },
+      },
+      true,
+    ],
+    [
+      'a business message with a file over the cap in its header',
+      {
+        ...text('A', 'c@s.whatsapp.net'),
+        message: { interactiveMessage: { header: { documentMessage: { fileLength: 60 * 1024 * 1024 } } } },
+      },
+      false,
+    ],
+    [
+      'a product with its picture',
+      {
+        ...text('A', 'c@s.whatsapp.net'),
+        message: { productMessage: { product: { productId: 'P1', productImage: { fileLength: 3 } } } },
+      },
+      true,
+    ],
+    [
+      'a business message with a title in its header',
+      { ...text('A', 'c@s.whatsapp.net'), message: { interactiveMessage: { header: { title: 'Bill' } } } },
+      false,
+    ],
   ] as Array<[string, WAMessage, boolean]>)(
     'plans a download for %s exactly when processing downloads it',
     async (_, msg, planned) => {
@@ -1829,12 +2276,13 @@ describe('Baileys inbound messages held for storage', () => {
       const { events } = build(4, h.callbacks, store);
       upsert(events, text('M', CHAT));
       await flush();
+      const began = Date.now();
       upsert(events, reaction('R', 'M', 'ok'));
-      await sleep(40);
-      expect(h.announcedAs('message.reaction')).toEqual([]);
+      await waitUntil(() => h.announcedAs('message.reaction').length > 0, 4_000);
 
-      await sleep(120);
       expect(h.announcedAs('message.reaction')).toHaveLength(1);
+      // Three deadlines of 30 ms, of which a timer may count a millisecond short.
+      expect(Date.now() - began).toBeGreaterThanOrEqual(89);
       expect(internals(events)).toEqual({ waiting: 0, queued: 0 });
     });
 
@@ -1985,7 +2433,7 @@ describe('Baileys inbound messages held for storage', () => {
       upsert(events, text('M', CHAT));
       await flush();
       upsert(events, edit('E', 'M', 'fixed'));
-      await sleep(120);
+      await waitUntil(() => h.announcedAs('message.edited').length > 0, 4_000);
       expect(h.announcedAs('message.edited')).toHaveLength(1);
       answer.resolve();
       await flush();
@@ -2476,6 +2924,19 @@ describe('whatsapp-web.js inbound messages held for storage', () => {
       ['mine', true],
       ['theirs', false],
     ]);
+  });
+
+  it('names the channel in the arrival of a post the account made there on its phone', async () => {
+    const h = heldProjector();
+    const admitInbound = jest.fn(h.callbacks.admitInbound);
+    const { client } = build({ ...h.callbacks, admitInbound });
+    const channel = '120363000000000002@newsletter';
+    const post = ownEcho('post', '628123@c.us', undefined, 'hi');
+    // The page keeps such a post as one from the channel to the account.
+    client.emit('message_create', { ...post, id: { ...post.id, remote: channel }, from: channel });
+    await flush();
+
+    expect(admitInbound.mock.calls.map(([a]) => [a.id, a.chatId, a.fromMe])).toEqual([['post', channel, true]]);
   });
 
   it('names the sender behind a group message in the arrival', async () => {

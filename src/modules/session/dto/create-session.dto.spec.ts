@@ -93,7 +93,7 @@ describe('CreateSessionDto config validation', () => {
 });
 
 /**
- * The three keys the session reads are held to the same rules as PATCH /config. Stored unvalidated, an
+ * The five keys the session reads are held to the same rules as PATCH /config. Stored unvalidated, an
  * out-of-range value was clamped at start time without a word: -1 or 0.5 became 0 and disabled
  * reconnect, and the string "true" left autoRejectCalls off.
  */
@@ -111,6 +111,13 @@ describe('CreateSessionDto config keys through the global pipe', () => {
     [{ maxReconnectAttempts: 50 }, 'config.maxReconnectAttempts must not be greater than 20'],
     [{ reconnectBaseDelay: 500 }, 'config.reconnectBaseDelay must not be less than 1000'],
     [{ autoRejectCalls: 'yes' }, 'config.autoRejectCalls must be a boolean value'],
+    [{ linkPreview: 'no' }, 'config.linkPreview must be a boolean value'],
+    // A nested value is judged as one property, so its error reaches the 400 (configErrors reads only top-level constraints).
+    [{ quietHours: { start: 5, end: 5 } }, 'config.quietHours.start and quietHours.end must differ'],
+    [{ quietHours: { start: 22, end: 7, timeZone: 'Mars/Olympus' } }, 'config.quietHours.timeZone must be an IANA'],
+    [{ quietHours: true }, 'config.quietHours must be false or an object'],
+    [{ minGapMs: 3_600_001 }, 'config.minGapMs must not be greater than 3600000'],
+    [{ maxPerHour: 10_001 }, 'config.maxPerHour must not be greater than 10000'],
   ])('refuses %j with a 400 naming the key', async (config, message) => {
     const error = await create(config).then(
       () => undefined,
@@ -123,8 +130,29 @@ describe('CreateSessionDto config keys through the global pipe', () => {
   });
 
   it('stores the strict spellings PATCH /config accepts as their typed values', async () => {
-    const dto = await create({ autoRejectCalls: 'true', maxReconnectAttempts: '5', reconnectBaseDelay: 2000 });
-    expect(dto.config).toEqual({ autoRejectCalls: true, maxReconnectAttempts: 5, reconnectBaseDelay: 2000 });
+    const dto = await create({
+      autoRejectCalls: 'true',
+      maxReconnectAttempts: '5',
+      reconnectBaseDelay: 2000,
+      linkPreview: 'false',
+    });
+    expect(dto.config).toEqual({
+      autoRejectCalls: true,
+      maxReconnectAttempts: 5,
+      reconnectBaseDelay: 2000,
+      linkPreview: false,
+    });
+  });
+
+  it.each(['minGapMs', 'maxPerHour'])('stores %s as a number, and false as 0', async key => {
+    expect((await create({ [key]: '3000' })).config).toEqual({ [key]: 3000 });
+    expect((await create({ [key]: false })).config).toEqual({ [key]: 0 });
+  });
+
+  it('stores quiet hours as sent', async () => {
+    const dto = await create({ quietHours: { start: 22, end: 7, timeZone: 'Asia/Riyadh' } });
+    expect(dto.config).toEqual({ quietHours: { start: 22, end: 7, timeZone: 'Asia/Riyadh' } });
+    expect((await create({ quietHours: false })).config).toEqual({ quietHours: false });
   });
 
   it('keeps unknown keys and leaves absent ones absent', async () => {

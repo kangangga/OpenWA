@@ -1,6 +1,7 @@
 import { Injectable, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createLogger } from './logger.service';
+import { resolveNonNegativeIntEnv } from '../utils/env-int';
 import {
   DEFAULT_SHUTDOWN_DELAY_MS,
   DEFAULT_WEBHOOK_SHUTDOWN_DRAIN_MS,
@@ -58,7 +59,15 @@ export class ShutdownService {
     if (!this.shuttingDown) {
       this.shuttingDown = true;
       this.logger.log('Entering draining state — readiness now reports 503');
-      for (const listener of this.shutdownListeners) listener();
+      for (const listener of this.shutdownListeners) {
+        try {
+          listener();
+        } catch (error) {
+          this.logger.warn('Shutdown listener threw an error', {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
     }
   }
 
@@ -96,8 +105,8 @@ export class ShutdownService {
         // The exit status mirrors the teardown outcome: 0 when teardown completed, 1 when it
         // failed, so an orchestrator (k8s, systemd, docker restart policies) must not read a
         // resource-leaking shutdown as a clean one. A teardown that hangs is cut by the force-exit
-        // timer above, or by a repeat stop signal 1 s or more after the first (stop-signals.ts; a
-        // repeat inside that window is the same signal delivered twice and is ignored).
+        // timer above, or by a repeat SIGTERM or SIGINT 1 s or more after the first (stop-signals.ts;
+        // a repeat inside that window is the same signal delivered twice and is ignored, as is a SIGHUP).
         let exitCode = 0;
         try {
           if (this.destroyCallback) {
@@ -126,9 +135,8 @@ export class ShutdownService {
    * or a dev Ctrl+C is not slowed by a grace it does not need.
    */
   private resolveDelay(): number {
-    const parsed = Number.parseInt(process.env.SHUTDOWN_DELAY_MS ?? '', 10);
-    if (Number.isInteger(parsed) && parsed >= 0) return parsed;
     const env = process.env.NODE_ENV;
-    return env === 'development' || env === 'test' ? 0 : DEFAULT_SHUTDOWN_DELAY_MS;
+    const fallback = env === 'development' || env === 'test' ? 0 : DEFAULT_SHUTDOWN_DELAY_MS;
+    return resolveNonNegativeIntEnv(process.env.SHUTDOWN_DELAY_MS, fallback);
   }
 }

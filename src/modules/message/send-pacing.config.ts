@@ -1,4 +1,6 @@
 import { ConfigService } from '@nestjs/config';
+import { MAX_RETENTION_MS, resolvePositiveIntEnv } from '../../common/utils/env-int';
+import { parseQuietHours, type QuietHoursWindow } from '../../common/utils/quiet-hours';
 
 /**
  * Pacing policy for outbound sends, resolved from the environment.
@@ -18,8 +20,10 @@ export interface SendPacingConfig {
   warmupSchedule: number[];
   /**
    * Daily allowance for **cold reachouts** — the first message to a chat this account has no history
-   * with in either direction. Same by-age shape as `warmupSchedule`, and a single number is a flat
-   * cap. `0` or `off` disables the rule (an empty value does too, outside a container env).
+   * with in either direction, under any form the contact is stored by (its phone, or a lid the gateway
+   * holds a reported pairing for; a lid sees its phone but not that phone's other lids). Same by-age
+   * shape as `warmupSchedule`, and a single number is a flat cap. `0` or `off` disables the rule (an
+   * empty value does too, outside a container env).
    *
    * Separate from the overall cap because the two bound different risks. Answering people who
    * already wrote to you is not what gets numbers banned; starting conversations with strangers is,
@@ -30,6 +34,27 @@ export interface SendPacingConfig {
   breakerThreshold: number;
   /** How long the breaker stays open before it lets traffic through again. */
   breakerCooldownMs: number;
+  /**
+   * `SEND_QUIET_HOURS`: local hours during which every send is refused until the window ends, or null
+   * for none. Independent of `enabled`: it applies whenever it is set, and a session's own
+   * `config.quietHours` overrides it (see SendPacingService.assertOutsideQuietHours). Boot refuses a
+   * malformed value (quietHoursEnvError), so null here only ever means unset or `off`.
+   */
+  quietHours: QuietHoursWindow | null;
+  /** `SEND_QUIET_HOURS_TZ`, default UTC: the zone of the window above and of a session window that names none. */
+  quietHoursTimeZone: string;
+  /**
+   * `SEND_PACING_MIN_GAP_MS`: the least time between two sends of one session, or null for none.
+   * Independent of `enabled`. A session's own `config.minGapMs` overrides it (see
+   * SendPacingService.assertMinGap). Boot refuses a malformed value, so null here only means unset or `off`.
+   */
+  minGapMs: number | null;
+  /**
+   * `SEND_PACING_MAX_PER_HOUR`: the most sends of one session in any 60 minutes, or null for no limit. Independent of
+   * `enabled`, like the gap above, and a session's own `config.maxPerHour` overrides it (see
+   * SendPacingService.assertUnderHourlyCap). A malformed value stops the boot as well.
+   */
+  maxPerHour: number | null;
 }
 
 /** A cautious two-week ramp: ~1 message every 3 minutes on day one, ~2/minute by the second week. */
@@ -46,6 +71,63 @@ const MIN_DAILY_CAP = 1;
 const MAX_DAILY_CAP = 100_000;
 const MIN_BREAKER_THRESHOLD = 1;
 const MIN_BREAKER_COOLDOWN_MS = 1000;
+/** The longest gap: an hour is the most a caller is asked to wait before it sends again. 0 is "no gap". */
+export const MAX_GAP_MS = 60 * 60_000;
+
+/** The largest hourly cap: what a session lets through in an hour is kept in memory. 0 is "no cap". */
+export const MAX_HOURLY_CAP = 10_000;
+
+const isOff = (raw: string | undefined): boolean => {
+  const value = raw?.trim().toLowerCase();
+  return value === undefined || value === '' || value === 'off' || value === '0';
+};
+
+/** Why the value of a limit that `0` or `off` turns off cannot be used, or null when it can (or is unset). */
+function limitEnvError(name: string, unit: string, raw: string | undefined, max: number): string | null {
+  if (isOff(raw)) return null;
+  const value = Number(raw!.trim());
+  if (!Number.isInteger(value) || value < 0 || value > max) {
+    return `${name} must be a whole number of ${unit} from 0 to ${max}, or off (got ${JSON.stringify(raw)})`;
+  }
+  return null;
+}
+
+/**
+ * Why `SEND_PACING_MIN_GAP_MS` cannot be used, or null when it can (or is unset). Boot refuses on it:
+ * a typo that silently meant "no gap" would send as fast as callers ask, which is what they set it against.
+ */
+export const minGapEnvError = (raw: string | undefined): string | null =>
+  limitEnvError('SEND_PACING_MIN_GAP_MS', 'milliseconds', raw, MAX_GAP_MS);
+
+/** The same for `SEND_PACING_MAX_PER_HOUR`, where a typo would mean "no cap". */
+export const maxPerHourEnvError = (raw: string | undefined): string | null =>
+  limitEnvError('SEND_PACING_MAX_PER_HOUR', 'sends', raw, MAX_HOURLY_CAP);
+
+/** The environment's minimum gap, or null for none. A value boot would refuse also reads as none. */
+export function parseMinGap(raw: string | undefined): number | null {
+  return minGapEnvError(raw) || isOff(raw) ? null : Number(raw!.trim());
+}
+
+/** The environment's hourly cap, read the same way. */
+export function parseMaxPerHour(raw: string | undefined): number | null {
+  return maxPerHourEnvError(raw) || isOff(raw) ? null : Number(raw!.trim());
+}
+
+/** A limit of a session's stored config: 0 for none, or null when the session follows the environment. */
+function sessionLimit(config: unknown, key: 'minGapMs' | 'maxPerHour', max: number): number | null {
+  const value = (config as Record<string, unknown> | null | undefined)?.[key];
+  if (value === false) return 0;
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max ? value : null;
+}
+
+/**
+ * The `minGapMs` of a session's stored config: 0 for no gap, or null when the session follows
+ * `SEND_PACING_MIN_GAP_MS`, which a value written around the validator does too.
+ */
+export const sessionMinGap = (config: unknown): number | null => sessionLimit(config, 'minGapMs', MAX_GAP_MS);
+
+/** The `maxPerHour` of a session's stored config: 0 for no cap, or null when it follows `SEND_PACING_MAX_PER_HOUR`. */
+export const sessionMaxPerHour = (config: unknown): number | null => sessionLimit(config, 'maxPerHour', MAX_HOURLY_CAP);
 
 /**
  * Parse a comma-separated warm-up schedule (`"20,40,80"`). Any malformed entry falls the WHOLE
@@ -61,17 +143,21 @@ function parseSchedule(raw: string | undefined, fallback: number[]): number[] {
     return fallback === DEFAULT_COLD_SCHEDULE ? [] : fallback;
   }
   if (!raw) return fallback;
-  const parts = raw.split(',').map(part => Number(part.trim()));
-  if (parts.length === 0 || parts.some(n => !Number.isFinite(n) || n < MIN_DAILY_CAP || n > MAX_DAILY_CAP)) {
+  const parts = raw.split(',').map(part => resolvePositiveIntEnv(part, 0, MAX_DAILY_CAP));
+  if (parts.length === 0 || parts.some(n => n < MIN_DAILY_CAP)) {
     return fallback;
   }
-  return parts.map(n => Math.floor(n));
+  return parts;
 }
 
-function parsePositiveInt(raw: string | undefined, fallback: number, min: number): number {
-  const value = Number(raw);
-  if (!Number.isFinite(value) || value < min) return fallback;
-  return Math.floor(value);
+function parsePositiveInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
+  const value = resolvePositiveIntEnv(raw, 0, max);
+  return value >= min ? value : fallback;
 }
 
 /** Derive the policy from an environment map. Pure and parameterised for testability. */
@@ -89,7 +175,12 @@ export function computeSendPacingConfig(env: NodeJS.ProcessEnv = process.env): S
       env.SEND_PACING_BREAKER_COOLDOWN_MS,
       DEFAULT_BREAKER_COOLDOWN_MS,
       MIN_BREAKER_COOLDOWN_MS,
+      MAX_RETENTION_MS,
     ),
+    quietHours: parseQuietHours(env.SEND_QUIET_HOURS, env.SEND_QUIET_HOURS_TZ),
+    quietHoursTimeZone: env.SEND_QUIET_HOURS_TZ?.trim() || 'UTC',
+    minGapMs: parseMinGap(env.SEND_PACING_MIN_GAP_MS),
+    maxPerHour: parseMaxPerHour(env.SEND_PACING_MAX_PER_HOUR),
   };
 }
 

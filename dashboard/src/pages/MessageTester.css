@@ -23,6 +23,9 @@
 
 .message-tester .compose-panel,
 .message-tester .response-panel {
+  /* A grid item will not shrink below its content: a long group name or an unbroken token in an error would widen
+     the whole form past a phone screen, where the page clips what falls outside. */
+  min-width: 0;
   background: var(--bg-white);
   border-radius: 12px;
   padding: 1.5rem;
@@ -57,7 +60,7 @@
   width: 100%;
   padding: 0.75rem 1rem;
   font-size: 0.9375rem;
-  border: 1px solid var(--border);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius);
   background-color: var(--bg-white);
   transition: border-color 0.2s;
@@ -68,11 +71,20 @@
 .message-tester .form-group textarea:focus {
   outline: none;
   border-color: var(--focus-ring);
+  box-shadow: 0 0 0 1px var(--focus-ring);
+}
+
+/* A select keeps the glow of the global select:focus, which the box-shadow above replaces. */
+.message-tester .form-group select:focus {
+  box-shadow:
+    0 0 0 1px var(--focus-ring),
+    0 0 0 3px rgba(37, 211, 102, 0.1);
 }
 
 .message-tester .form-group textarea {
   resize: vertical;
   min-height: 100px;
+  unicode-bidi: plaintext;
 }
 
 .message-tester .form-group .hint {
@@ -157,6 +169,22 @@
   color: var(--error-text);
 }
 
+.message-tester .response-status.warning {
+  background: rgba(245, 158, 11, 0.14);
+  color: var(--warning-text);
+}
+
+.message-tester .response-uncertain-note {
+  margin-bottom: 1rem;
+  padding: 0.75rem 1rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--warning);
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--warning-text);
+  font-size: 0.875rem;
+  line-height: 1.45;
+}
+
 .message-tester .response-details {
   margin-bottom: 1rem;
 }
@@ -164,6 +192,8 @@
 .message-tester .detail-row {
   display: flex;
   justify-content: space-between;
+  /* A value that wraps (a long error text) must not run into its label. */
+  gap: 1rem;
   padding: 0.625rem 0;
   border-bottom: 1px solid var(--border);
 }
@@ -178,6 +208,8 @@
 }
 
 .message-tester .detail-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 0.875rem;
   color: var(--text-primary);
   font-weight: 500;
@@ -300,6 +332,11 @@
   color: var(--error-text);
 }
 
+.message-tester .lines-left-out {
+  color: var(--warning-text);
+  white-space: nowrap;
+}
+
 .message-tester .form-group .hint:empty {
   margin-top: 0;
 }
@@ -389,6 +426,12 @@
   margin: 0;
 }
 
+/* A native checkbox shows no border and draws its outline ring on keyboard focus, so the ring the text fields take
+   is not drawn around it. */
+.message-tester .form-group input[type='checkbox']:focus {
+  box-shadow: none;
+}
+
 .message-tester .group-picker {
   display: flex;
   flex-direction: column;
@@ -445,6 +488,7 @@
 }
 
 .message-tester .group-picker-option span {
+  unicode-bidi: plaintext;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -471,10 +515,6 @@
   color: var(--text-secondary);
 }
 
-.message-tester .detail-row.group-failures {
-  gap: 1rem;
-}
-
 .message-tester .detail-row.group-failures ul {
   margin: 0;
   padding: 0;
@@ -483,13 +523,19 @@
   text-align: end;
 }
 
-/* Bulk batch progress block in the response panel. */
+/* A bulk batch in the response panel (BatchPanel). */
 .message-tester .batch-status {
   margin-bottom: 1rem;
   padding: 0.875rem 1rem;
   background: var(--bg-light);
   border: 1px solid var(--border);
   border-radius: var(--radius);
+}
+
+/* The block has its own padding above the first row. */
+.message-tester .batch-status .detail-row {
+  margin-bottom: 0.875rem;
+  padding-top: 0;
 }
 
 .message-tester .batch-status-row {
@@ -514,7 +560,8 @@
   color: var(--info);
 }
 
-.message-tester .batch-badge.completed {
+.message-tester .batch-badge.completed,
+.message-tester .batch-badge.sent {
   background: rgba(37, 211, 102, 0.12);
   color: var(--primary-text);
 }
@@ -524,7 +571,8 @@
   color: var(--error-text);
 }
 
-.message-tester .batch-badge.cancelled {
+.message-tester .batch-badge.cancelled,
+.message-tester .batch-badge.notSent {
   background: rgba(100, 116, 139, 0.12);
   color: var(--text-secondary);
 }
@@ -548,6 +596,89 @@
   color: var(--text-secondary);
 }
 
+/* A batch holds at most 100 recipients, so the list scrolls inside the panel instead of paging. */
+.message-tester .batch-results {
+  max-height: 60vh;
+  margin-top: 0.75rem;
+  overflow: auto;
+  background: var(--bg-white);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.message-tester .batch-results + .browse-btn {
+  margin-top: 0.75rem;
+}
+
+/* Always in sight, so a list that is cut between two rows still shows that it goes on. */
+.message-tester .batch-results::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.message-tester .batch-results::-webkit-scrollbar-thumb {
+  background: var(--text-muted);
+  border-radius: 3px;
+}
+
+.message-tester .batch-results table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8125rem;
+}
+
+.message-tester .batch-results th,
+.message-tester .batch-results td {
+  padding: 0.5rem;
+  text-align: start;
+  vertical-align: top;
+  color: var(--text-primary);
+}
+
+.message-tester .batch-results th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-light);
+  color: var(--text-secondary);
+}
+
+.message-tester .batch-results tbody tr {
+  border-top: 1px solid var(--border);
+}
+
+.message-tester .batch-results code,
+.message-tester .batch-results bdi,
+.message-tester .batch-results .batch-badge {
+  white-space: nowrap;
+}
+
+/* The gap is the badge's, because a bdi takes its own direction and so would its inline margin. As a block of its own
+   the badge lets the line break before a time that does not fit. */
+.message-tester .batch-results .batch-badge {
+  display: inline-block;
+  margin-inline-end: 0.5rem;
+}
+
+.message-tester .batch-results bdi {
+  color: var(--text-secondary);
+}
+
+.message-tester .batch-row-error {
+  display: block;
+  margin-top: 0.25rem;
+  color: var(--error-text);
+  overflow-wrap: anywhere;
+}
+
+.message-tester .batch-row-uncertain {
+  color: var(--warning-text);
+}
+
+/* The gateway's own words add to that; in red they would call the row failed. */
+.message-tester .batch-row-uncertain ~ .batch-row-error {
+  color: inherit;
+}
+
 .message-tester .batch-cancel-btn {
   padding: 0.25rem 0.75rem;
   font-size: 0.75rem;
@@ -559,11 +690,11 @@
   cursor: pointer;
 }
 
-.message-tester .batch-cancel-btn:hover:not(:disabled) {
+.message-tester .batch-cancel-btn:hover:not([aria-disabled='true']) {
   background: rgba(239, 68, 68, 0.08);
 }
 
-.message-tester .batch-cancel-btn:disabled {
+.message-tester .batch-cancel-btn[aria-disabled='true'] {
   opacity: 0.6;
   cursor: not-allowed;
 }
@@ -628,4 +759,21 @@
   padding: 0;
   margin: 0;
   min-width: 0;
+}
+
+/* Forced colours drop fills: a toggle that is on draws a heavy frame, the send button a frame, and the thumb of a
+   scrollbar takes a system colour. */
+@media (forced-colors: active) {
+  .message-tester .toggle-group button.active,
+  .message-tester .toggle-group.toggle-group-wrap button.active {
+    border: 3px solid CanvasText;
+  }
+
+  .message-tester .send-btn {
+    border: 1px solid ButtonText;
+  }
+
+  .message-tester .batch-results::-webkit-scrollbar-thumb {
+    background: CanvasText;
+  }
 }

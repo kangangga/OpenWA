@@ -16,12 +16,75 @@
 /** A WhatsApp JID, e.g. `628123456789@c.us` (user) or `120363…@g.us` (group). */
 export type Jid = string;
 
+/** A surface that may be removed from an API key's role-derived access. */
+// BEGIN GENERATED: ApiKeyCapability
+export type ApiKeyCapability =
+  | 'apikeys:manage'
+  | 'audit:read'
+  | 'automation:read'
+  | 'automation:write'
+  | 'calls:manage'
+  | 'catalog:read'
+  | 'catalog:send'
+  | 'channels:read'
+  | 'channels:write'
+  | 'chats:manage'
+  | 'chats:read'
+  | 'contacts:read'
+  | 'contacts:write'
+  | 'events:read'
+  | 'groups:invite'
+  | 'groups:manage'
+  | 'groups:read'
+  | 'infra:read'
+  | 'infra:write'
+  | 'integrations:manage'
+  | 'labels:read'
+  | 'labels:write'
+  | 'media:convert'
+  | 'messages:delete'
+  | 'messages:edit'
+  | 'messages:moderate'
+  | 'messages:read'
+  | 'messages:send'
+  | 'plugins:read'
+  | 'plugins:write'
+  | 'profile:write'
+  | 'search:read'
+  | 'sessions:config'
+  | 'sessions:create'
+  | 'sessions:lifecycle'
+  | 'sessions:pair'
+  | 'sessions:proxy'
+  | 'sessions:read'
+  | 'settings:read'
+  | 'stats:read'
+  | 'status:delete'
+  | 'status:read'
+  | 'status:send'
+  | 'templates:read'
+  | 'templates:write'
+  | 'webhooks:read'
+  | 'webhooks:write';
+// END GENERATED: ApiKeyCapability
+
 /** Chat/message kind discriminator. */
+// BEGIN GENERATED: ChatKind
 export type ChatKind = 'individual' | 'group' | 'channel' | 'status' | 'broadcast' | 'unknown';
+// END GENERATED: ChatKind
 
 /** Session lifecycle status. */
+// BEGIN GENERATED: SessionStatus
 export type SessionStatus =
-  'created' | 'initializing' | 'qr_ready' | 'authenticating' | 'ready' | 'disconnected' | 'action_required' | 'failed';
+  | 'created'
+  | 'initializing'
+  | 'qr_ready'
+  | 'authenticating'
+  | 'ready'
+  | 'disconnected'
+  | 'action_required'
+  | 'failed';
+// END GENERATED: SessionStatus
 
 /** Minimal success envelope returned by some state-changing endpoints. */
 export interface SuccessResult {
@@ -33,11 +96,7 @@ export interface SuccessResult {
 export interface ParticipantResult {
   /** Neutral participant id the outcome belongs to. */
   id: string;
-  /**
-   * True only when the engine confirmed the change for this participant. Engines that confirm the
-   * batch rather than each member report one success entry per requested id, so `true` does not
-   * always mean the engine spoke about that participant individually.
-   */
+  /** True only when the engine confirmed the change for this participant. */
   success: boolean;
   /** The engine's own status code, when it gave one. */
   status?: number;
@@ -96,11 +155,12 @@ export interface SessionResponse {
  * A restriction WhatsApp has in force on a session's account.
  *
  * `reachout_timelock` leaves the session connected and existing chats working — only starting new
- * conversations is blocked — whereas `tos_block` and `proxy_block` refuse the connection itself and
- * therefore cannot coexist with a `ready` status.
+ * conversations is blocked — whereas `tos_block`, `proxy_block` and `passkey_required` stop a link or
+ * the connection itself and therefore cannot coexist with a `ready` status. `passkey_required` means
+ * WhatsApp asked for a passkey to finish linking a device, which the Baileys engine cannot answer.
  */
 export interface AccountRestriction {
-  kind: 'reachout_timelock' | 'tos_block' | 'proxy_block';
+  kind: 'reachout_timelock' | 'tos_block' | 'proxy_block' | 'passkey_required';
   /** The engine's own token for the cause, verbatim (`TOS_BLOCK`, `BIZ_QUALITY`, …). */
   code: string;
   /** ISO timestamp when enforcement ends, when WhatsApp states one. */
@@ -169,14 +229,42 @@ export interface GroupJoinInfo {
 /**
  * A session's effective runtime configuration.
  *
- * Only `maxReconnectAttempts` is nullable, and `null` there means UNLIMITED — not "unset". The
- * server always reports a concrete `reconnectBaseDelay` and `autoRejectCalls`.
+ * `null` on `maxReconnectAttempts` means UNLIMITED — not "unset"; `null` on `linkPreview` means the
+ * engine's own default. The server always reports a concrete `reconnectBaseDelay` and `autoRejectCalls`.
  */
 export interface SessionConfig {
   /** Baileys only: whatsapp-web.js stores the flag but cannot reject a call, so calls keep ringing there. */
   autoRejectCalls: boolean;
   maxReconnectAttempts: number | null;
   reconnectBaseDelay: number;
+  /** Link preview of a `send-text` or `send-template` that sets none; `null` keeps the engine's default. */
+  linkPreview: boolean | null;
+  /**
+   * This session's own quiet hours: a window, `false` for none even when `SEND_QUIET_HOURS` sets one, or
+   * `null` when it follows `SEND_QUIET_HOURS`.
+   */
+  quietHours: QuietHoursSetting | false | null;
+  /**
+   * This session's own minimum gap between two sends, in milliseconds: `0` for none even when
+   * `SEND_PACING_MIN_GAP_MS` sets one, or `null` when it follows `SEND_PACING_MIN_GAP_MS`.
+   */
+  minGapMs: number | null;
+  /**
+   * This session's own hourly cap, the most sends in any 60 minutes: `0` for none even when
+   * `SEND_PACING_MAX_PER_HOUR` sets one, or `null` when it follows `SEND_PACING_MAX_PER_HOUR`.
+   */
+  maxPerHour: number | null;
+}
+
+/**
+ * A quiet-hours window in whole local hours: `start` inclusive, `end` exclusive (0-23, not equal), wrapping
+ * midnight when `start > end`. Sends inside it are refused with `429 SEND_PACING_LIMITED`.
+ */
+export interface QuietHoursSetting {
+  start: number;
+  end: number;
+  /** IANA zone; defaults to `SEND_QUIET_HOURS_TZ`, or UTC. */
+  timeZone?: string;
 }
 
 /**
@@ -189,6 +277,23 @@ export interface UpdateSessionConfigRequest {
   autoRejectCalls?: boolean | null;
   maxReconnectAttempts?: number | null;
   reconnectBaseDelay?: number | null;
+  /**
+   * Link preview for a send-text or send-template that sets neither `linkPreview` nor `customLinkPreview`.
+   * `null` restores the engine's default.
+   */
+  linkPreview?: boolean | null;
+  /** Quiet hours of this session: a window, `false` to opt out of `SEND_QUIET_HOURS`, `null` to follow it again. */
+  quietHours?: QuietHoursSetting | false | null;
+  /**
+   * Minimum gap between two sends of this session, in whole milliseconds up to 3600000. A send that comes sooner is
+   * refused with `429 SEND_PACING_LIMITED`. `0` opts out of `SEND_PACING_MIN_GAP_MS`, `null` follows it again.
+   */
+  minGapMs?: number | null;
+  /**
+   * The most sends of this session in any 60 minutes, a whole number up to 10000. One more is refused with
+   * `429 SEND_PACING_LIMITED`. `0` opts out of `SEND_PACING_MAX_PER_HOUR`, `null` follows it again.
+   */
+  maxPerHour?: number | null;
 }
 
 /** Masked per-session proxy configuration — credentials are never returned. */
@@ -236,7 +341,8 @@ export interface SessionStatsOverview {
   ready: number;
   disconnected: number;
   byStatus: Record<string, number>;
-  memoryUsage: { heapUsed: number; heapTotal: number; rss: number };
+  /** Process memory snapshot; only returned for unscoped ADMIN keys. */
+  memoryUsage?: { heapUsed: number; heapTotal: number; rss: number };
 }
 
 // ── Message ───────────────────────────────────────────────────────
@@ -257,7 +363,8 @@ export interface SendTextRequest {
   /**
    * Controls the URL preview. `false` suppresses it on both engines. Otherwise the engines differ:
    * whatsapp-web.js builds one in-page by default, while on Baileys a preview is OPT-IN — it needs
-   * `true`, because generating one is a blocking outbound fetch per URL.
+   * `true`, because generating one is a blocking outbound fetch of the first URL in the text. Unset,
+   * the session's `linkPreview` config applies when one is set (OpenWA 0.30.3 or later).
    */
   linkPreview?: boolean;
   /**
@@ -282,6 +389,33 @@ export interface SendTextRequest {
   quotedMessageId?: string;
 }
 
+/** One photo of a {@link SendAlbumRequest}. */
+export interface AlbumItem {
+  /** Mutually exclusive with `base64`. */
+  url?: string;
+  /** Requires `mimetype`. */
+  base64?: string;
+  /** An image type. */
+  mimetype?: string;
+  /** Max 255 chars. */
+  filename?: string;
+  /** Max 1024 chars. */
+  caption?: string;
+}
+
+export interface SendAlbumRequest {
+  chatId: Jid;
+  /** 2 to 30 photos, sent in this order. */
+  items: AlbumItem[];
+}
+
+export interface AlbumResponse {
+  /** The album's id, which every photo of it carries as `album.id`. */
+  albumId: string;
+  /** One per photo, in the order of the request. */
+  messages: MessageResponse[];
+}
+
 export interface SendMediaRequest {
   chatId: Jid;
   /** Mutually exclusive with `base64`. */
@@ -290,8 +424,8 @@ export interface SendMediaRequest {
   base64?: string;
   mimetype?: string;
   /**
-   * Shown only on document sends; defaults to `file` when omitted (whatsapp-web.js first tries the URL basename).
-   * Max 255 chars.
+   * Shown only on document sends. When omitted, a document sent by URL is named after the last part of the URL
+   * path, any other one `file`. Max 255 chars.
    */
   filename?: string;
   /** Max 1024 chars. */
@@ -386,7 +520,9 @@ export interface DeleteMessageRequest {
 }
 
 /** Pin windows WhatsApp recognises, in seconds: 24h, 7d, 30d. */
+// BEGIN GENERATED: PinDurationSeconds
 export type PinDurationSeconds = 86400 | 604800 | 2592000;
+// END GENERATED: PinDurationSeconds
 
 export interface PinMessageRequest {
   chatId: Jid;
@@ -569,6 +705,7 @@ export interface MessageRecord {
  * payloads and the websocket all use these values (raw engine tokens are normalized at the
  * adapter boundary).
  */
+// BEGIN GENERATED: MessageType
 export type MessageType =
   | 'text'
   | 'image'
@@ -586,6 +723,7 @@ export type MessageType =
   | 'product'
   | 'masked'
   | 'unknown';
+// END GENERATED: MessageType
 
 /**
  * A message read live from WhatsApp by `messages.history()`. This is the engine
@@ -606,6 +744,14 @@ export interface ChatHistoryMessage {
   kind: ChatKind;
   /** Disappearing-messages timer on the chat, in seconds. Absent when the chat has none set. */
   ephemeralDuration?: number;
+  /** True when the sender forwarded this message rather than writing it. Absent otherwise. */
+  isForwarded?: boolean;
+  /** How many times the message has been forwarded. Set with `isForwarded`. */
+  forwardingScore?: number;
+  /** True when WhatsApp marks the message as written by a business's AI agent. Absent otherwise. */
+  isAiGenerated?: boolean;
+  /** On a copy sent beside a photo or video (in HD, for instance): the id of the message it copies. */
+  hdCopyOf?: string;
   /** For group messages, the participant who sent it (`from` is the group JID). */
   author?: Jid;
   mentionedIds?: Jid[];
@@ -689,6 +835,16 @@ export interface MessageReceiptsResponse {
   playedRemaining?: number;
 }
 
+/** The stored file of a message, as `messages.storeMedia` answers it. */
+export interface StoreMessageMediaResponse {
+  mimetype: string;
+  /** Left out for a file stored already when the storage does not tell its size. */
+  sizeBytes?: number;
+  filename?: string;
+  /** `true` when the file was fetched from WhatsApp now, `false` when it was stored already. */
+  fetched: boolean;
+}
+
 // ── Bulk ──────────────────────────────────────────────────────────
 
 export type BulkMessageType = 'text' | 'image' | 'video' | 'audio' | 'document';
@@ -747,7 +903,12 @@ export interface BatchMessageResult {
   status: BatchMessageStatus;
   messageId?: string;
   sentAt?: string;
-  error?: { code: string; message: string };
+  /**
+   * With `SEND_PACING_LIMITED`, `reason` is the rule that refused and `retryAfterSeconds` the wait from then on.
+   * With `SEND_FAILED`, `outcomeUnknown: true` says that the message may have gone out all the same: check the
+   * chat before sending to this recipient again.
+   */
+  error?: { code: string; message: string; reason?: string; retryAfterSeconds?: number; outcomeUnknown?: boolean };
 }
 
 /** Lifecycle of one recipient's send inside a batch — the `status` of {@link BatchMessageResult}. */
@@ -984,6 +1145,7 @@ export interface SetProfilePictureRequest {
 // ── Webhook ───────────────────────────────────────────────────────
 
 /** Events a webhook may subscribe to. Use `*` to receive all except `message.receipt`, which must be named. */
+// BEGIN GENERATED: WebhookEvent
 export type WebhookEvent =
   | 'message.received'
   | 'message.sent'
@@ -993,6 +1155,7 @@ export type WebhookEvent =
   | 'message.revoked'
   | 'message.reaction'
   | 'message.edited'
+  | 'status.received'
   | 'session.status'
   | 'session.qr'
   | 'session.authenticated'
@@ -1002,23 +1165,56 @@ export type WebhookEvent =
   | 'presence.update'
   | 'event.response'
   | 'poll.vote'
-  | 'call.accepted'
-  | 'call.rejected'
-  | 'call.missed'
+  | 'chat.update'
   | 'group.join'
   | 'group.leave'
   | 'group.update'
   | 'group.join_request'
   | 'call.received'
-  | 'status.received'
+  | 'call.accepted'
+  | 'call.rejected'
+  | 'call.missed'
   | '*';
+// END GENERATED: WebhookEvent
+
+/** Events a webhook delivery can carry (`WebhookEvent` without the `*` subscription wildcard). */
+// BEGIN GENERATED: WebhookDeliveryEvent
+export type WebhookDeliveryEvent =
+  | 'message.received'
+  | 'message.sent'
+  | 'message.ack'
+  | 'message.receipt'
+  | 'message.failed'
+  | 'message.revoked'
+  | 'message.reaction'
+  | 'message.edited'
+  | 'status.received'
+  | 'session.status'
+  | 'session.qr'
+  | 'session.authenticated'
+  | 'session.disconnected'
+  | 'session.reconnect_loop'
+  | 'session.restriction'
+  | 'presence.update'
+  | 'event.response'
+  | 'poll.vote'
+  | 'chat.update'
+  | 'group.join'
+  | 'group.leave'
+  | 'group.update'
+  | 'group.join_request'
+  | 'call.received'
+  | 'call.accepted'
+  | 'call.rejected'
+  | 'call.missed';
+// END GENERATED: WebhookDeliveryEvent
 
 /**
  * The JSON body of a webhook delivery (docs/06 section 6.6). `event` is `'test'` for a delivery
  * sent by the test endpoint. Verify the raw body with `verifyWebhookSignature` before parsing it.
  */
 export interface WebhookDelivery<TData = Record<string, unknown>> {
-  event: Exclude<WebhookEvent, '*'> | 'test';
+  event: WebhookDeliveryEvent | 'test';
   timestamp: string;
   sessionId: string;
   idempotencyKey: string;
@@ -1060,10 +1256,13 @@ export interface CreateWebhookRequest {
 }
 
 /**
- * Every field is a partial update. `secret: ''` and `headers: {}` are the documented "clear it"
+ * Every field is a partial update. `secret: ''` (or `null`) and `headers: {}` are the documented "clear it"
  * values; any other secret is still held to the 16-character minimum.
  */
-export type UpdateWebhookRequest = Partial<CreateWebhookRequest> & { active?: boolean };
+export type UpdateWebhookRequest = Omit<Partial<CreateWebhookRequest>, 'secret'> & {
+  secret?: string | null;
+  active?: boolean;
+};
 
 export interface WebhookResponse {
   id: string;
@@ -1136,10 +1335,16 @@ export interface WebhookRedriveResult {
   failed: number;
   /**
    * Selected rows not replayed: a hook cancelled the replay, or the row or its webhook changed during the call.
-   * Rows of a removed, disabled or unsubscribed webhook are left out before the batch and not counted.
+   * Also a row whose message has a delete or an edit still waiting to be stored: left as it is and not counted in
+   * `remaining`. Rows of a removed, disabled or unsubscribed webhook are left out before the batch and not counted.
    */
   skipped: number;
-  /** Rows the redrive would still take after this call: replayable, in scope, with an active subscribed webhook. */
+  /**
+   * Rows the redrive would still take after this call: replayable, in scope, with an active subscribed webhook.
+   * Not counting rows skipped because their message has a change still waiting to be stored; once it is stored, an
+   * announced revoke (`message.revoked`) leaves such a row with no event data, while a delete through the API or an
+   * edit may keep a changed copy (`replayable: true`).
+   */
   remaining: number;
 }
 
@@ -1147,12 +1352,23 @@ export interface WebhookRedriveResult {
 
 export interface ChatSummary {
   id: Jid;
+  /**
+   * `''` for a Baileys chat held under a privacy id (`@lid`) that has no name of its own: title it by `phone`,
+   * when present.
+   */
   name: string;
+  /**
+   * Baileys only; whatsapp-web.js sends none. Phone digits of a 1:1 chat WhatsApp holds under a privacy id
+   * (`@lid`), when the session can map it. Absent for a phone-keyed chat and when the mapping is unknown.
+   */
+  phone?: string;
   isGroup: boolean;
   unreadCount: number;
   /** Preview text of the last message (the server returns a plain string, not an object). */
   lastMessage?: string;
   lastMessageType?: MessageType;
+  /** Whether this account sent the last message, on any of its devices. Absent means unknown, not `false`. */
+  lastMessageFromMe?: boolean;
   /** Unix seconds of the last activity. */
   timestamp: number;
   kind: ChatKind;
@@ -1178,7 +1394,7 @@ export type CallLinkType = 'audio' | 'video';
 /** Body for {@link CallsResource.createLink}. */
 export interface CreateCallLinkRequest {
   type: CallLinkType;
-  /** Absolute epoch MILLISECONDS the call is scheduled to start at. */
+  /** Absolute epoch MILLISECONDS the call is scheduled to start at, a whole number: a fraction answers `400`. */
   startTime: number;
 }
 
@@ -1272,6 +1488,14 @@ export interface StatusResult {
   expiresAt: string;
 }
 
+/**
+ * WhatsApp status font family: 0 (default), 1, 2, 6 (bold), 7, 8, 9, 10. whatsapp-web.js honors only
+ * 0 to 7 and posts 8, 9 and 10 in the default font.
+ */
+// BEGIN GENERATED: StatusFont
+export type StatusFont = 0 | 1 | 2 | 6 | 7 | 8 | 9 | 10;
+// END GENERATED: StatusFont
+
 export interface SendTextStatusRequest {
   text: string;
   /** Recipient JIDs. Required on the Baileys engine (absent/empty → 400); omit on whatsapp-web.js, which broadcasts instead. */
@@ -1282,7 +1506,7 @@ export interface SendTextStatusRequest {
    * WhatsApp status font family: 0 (default), 1, 2, 6 (bold), 7, 8, 9, 10. whatsapp-web.js honors only
    * 0 to 7 and posts 8, 9 and 10 in the default font.
    */
-  font?: 0 | 1 | 2 | 6 | 7 | 8 | 9 | 10;
+  font?: StatusFont;
 }
 
 /** Media payload for a status post: provide `url` OR `base64`. */
@@ -1357,6 +1581,7 @@ export interface AuthValidateResponse {
   role?: 'admin' | 'operator' | 'viewer';
   engineType?: string;
   scoped?: boolean;
+  deniedPermissions?: ApiKeyCapability[];
 }
 
 // ── Template ──────────────────────────────────────────────────────

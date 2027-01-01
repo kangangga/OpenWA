@@ -2,6 +2,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Optional,
   Req,
   ServiceUnavailableException,
   UnauthorizedException,
@@ -16,12 +17,15 @@ import { Public } from '../auth/decorators/auth.decorators';
 import { SkipThrottle } from '@nestjs/throttler';
 import { ShutdownService } from '../../common/services/shutdown.service';
 import { AuthService } from '../auth/auth.service';
+import { BrowserSessionService } from '../auth/browser-session.service';
+import { extractBrowserSessionCookie } from '../auth/browser-session.util';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction } from '../audit/entities/audit-log.entity';
 import { SlidingWindowLimiter } from '../events/ws-rate-limit';
 import { limiterKeyForIp, resolveClientIp } from '../../common/utils/ip';
 import { presentedApiKey } from '../../common/security/bearer-token';
 import { createLogger } from '../../common/services/logger.service';
+import { selectOne } from '../../common/utils/shared-connection';
 
 interface DependencyStatus {
   status: 'up' | 'down';
@@ -34,6 +38,16 @@ interface HealthCheckResult {
 
 /** Bound each dependency probe so a hung connection can't stall the readiness check. */
 const READINESS_PROBE_TIMEOUT_MS = 3000;
+
+/** How long the verdict of one readiness probe answers the requests that follow it. */
+const READINESS_VERDICT_TTL_MS = 1000;
+
+interface ReadinessVerdict {
+  main: DependencyStatus['status'];
+  data: DependencyStatus['status'];
+  /** When the probe finished. */
+  at: number;
+}
 
 // Source the running version from package.json (same pattern as swagger.config.ts) so authenticated
 // callers (e.g. the dashboard) read it live and never show a stale build-time-baked version. Read
@@ -53,6 +67,7 @@ export class HealthController {
     private readonly authService: AuthService,
     private readonly configService: ConfigService,
     private readonly auditService: AuditService,
+    @Optional() private readonly browserSessionService?: BrowserSessionService,
   ) {
     // Bounds the audit rows one source IP can write per minute through this deliberately
     // unthrottled route: the health probes themselves must never be rate-limited, but without a
@@ -71,6 +86,9 @@ export class HealthController {
 
   // A key table that cannot be read fails every presentation the same way: log it once a minute, not once a probe.
   private readonly keyStoreFailureLogLimiter = new SlidingWindowLimiter(1, 60_000);
+
+  private verdict: ReadinessVerdict | null = null;
+  private pendingProbe: Promise<ReadinessVerdict> | null = null;
 
   @Get()
   @ApiOperation({ summary: 'Basic health check' })
@@ -96,13 +114,18 @@ export class HealthController {
    */
   private async hasValidApiKey(req: Request): Promise<boolean> {
     const rawKey = presentedApiKey(req.headers);
-    if (!rawKey) return false;
+    const cookieToken = rawKey === undefined ? extractBrowserSessionCookie(req.headers?.cookie) : undefined;
+    if (rawKey === undefined && !(cookieToken && this.browserSessionService)) return false;
     const clientIp = resolveClientIp(req, this.configService.get<string[]>('security.trustedProxies') ?? []);
     const subject = limiterKeyForIp(clientIp);
     const reservation = {};
     if (!this.keyValidationLimiter.allow(subject, reservation)) return false;
     try {
-      await this.authService.validateApiKey(rawKey, clientIp);
+      if (rawKey !== undefined) {
+        await this.authService.validateApiKey(rawKey, clientIp);
+      } else {
+        await this.browserSessionService!.validateSessionToken(cookieToken!, clientIp);
+      }
       this.keyValidationLimiter.refund(subject, reservation);
       return true;
     } catch (err) {
@@ -159,10 +182,7 @@ export class HealthController {
       throw new ServiceUnavailableException({ status: 'error', details: { shutdown: { status: 'draining' } } });
     }
 
-    const [main, data] = await Promise.all([
-      this.probeDatabase(this.mainDataSource),
-      this.probeDatabase(this.dataDataSource),
-    ]);
+    const { main, data } = await this.probeDatabases();
 
     const details: Record<string, DependencyStatus> = {
       mainDatabase: { status: main },
@@ -177,9 +197,29 @@ export class HealthController {
     return { status: 'ok', details };
   }
 
+  /**
+   * The verdict on both databases. The route is public and exempt from the throttler, so a flood of callers would
+   * otherwise queue two queries each in the connection pools, ahead of the application's own and of the load
+   * balancer's probe. Requests that arrive while a probe runs share it, and its verdict answers the next second.
+   */
+  private probeDatabases(): Promise<ReadinessVerdict> {
+    // A verdict dated in the future (the clock was set back) is not reused: the probe runs again.
+    const age = this.verdict ? Date.now() - this.verdict.at : -1;
+    if (this.verdict && age >= 0 && age < READINESS_VERDICT_TTL_MS) return Promise.resolve(this.verdict);
+    this.pendingProbe ??= Promise.all([
+      this.probeDatabase(this.mainDataSource),
+      this.probeDatabase(this.dataDataSource),
+    ])
+      .then(([main, data]) => (this.verdict = { main, data, at: Date.now() }))
+      .finally(() => {
+        this.pendingProbe = null;
+      });
+    return this.pendingProbe;
+  }
+
   private async probeDatabase(dataSource: DataSource): Promise<'up' | 'down'> {
     try {
-      await this.withTimeout(dataSource.query('SELECT 1'), READINESS_PROBE_TIMEOUT_MS);
+      await this.withTimeout(selectOne(dataSource), READINESS_PROBE_TIMEOUT_MS);
       return 'up';
     } catch {
       return 'down';

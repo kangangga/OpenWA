@@ -17,6 +17,7 @@ import { EngineThrottledError } from '../../../common/errors/engine-throttled.er
 import { EngineTransportError } from '../../../common/errors/engine-transport.error';
 import { SendIdempotencyInterceptor, sendFailureProvesNothingSent } from './send-idempotency.interceptor';
 import { hashSendRequest, SendIdempotencyService } from './send-idempotency.service';
+import { MAX_BODY_OBJECT_KEYS } from '../../../common/validation/body-width';
 
 describe('SendIdempotencyInterceptor', () => {
   let store: jest.Mocked<Pick<SendIdempotencyService, 'claim' | 'complete' | 'release' | 'markFailed'>>;
@@ -28,13 +29,20 @@ describe('SendIdempotencyInterceptor', () => {
     body: unknown = { chatId: 'c', text: 't' },
     rawHeaders?: string[],
     sessionId = 's1',
+    apiKeyId?: string,
   ) => {
     setHeader = jest.fn();
     return {
       getType: () => 'http',
       getHandler: () => ({ name: 'sendText' }),
       switchToHttp: () => ({
-        getRequest: () => ({ headers, params: { sessionId }, body, rawHeaders }),
+        getRequest: () => ({
+          headers,
+          params: { sessionId },
+          body,
+          rawHeaders,
+          ...(apiKeyId !== undefined ? { apiKey: { id: apiKeyId } } : {}),
+        }),
         getResponse: () => ({ setHeader }),
       }),
     } as unknown as ExecutionContext;
@@ -76,11 +84,27 @@ describe('SendIdempotencyInterceptor', () => {
     expect(out).toEqual({ messageId: 'm1' });
     expect(store.claim).toHaveBeenCalledWith({
       sessionId: 's1',
+      apiKeyId: '',
       key: 'k-1',
       route: 'sendText',
       requestHash: hashSendRequest('sendText', body),
     });
     expect(store.complete).toHaveBeenCalledWith('row-1', { messageId: 'm1' });
+  });
+
+  it('scopes claims by request.apiKey.id when authenticated via API key', async () => {
+    const body = { chatId: 'c', text: 't' };
+    await run(contextFor({ 'idempotency-key': 'k-1' }, body, undefined, 's1', 'key-123'), () =>
+      of({ messageId: 'm2' }),
+    );
+
+    expect(store.claim).toHaveBeenCalledWith({
+      sessionId: 's1',
+      apiKeyId: 'key-123',
+      key: 'k-1',
+      route: 'sendText',
+      requestHash: hashSendRequest('sendText', body),
+    });
   });
 
   it('leaves a path segment no session id can be to the handler, claiming nothing', async () => {
@@ -208,5 +232,34 @@ describe('sendFailureProvesNothingSent', () => {
 
   it('treats 501 as a refusal', () => {
     expect(HttpStatus.NOT_IMPLEMENTED).toBe(501);
+  });
+
+  it('rejects bodies exceeding width limits with BadRequestException before canonicalJson/store claim', async () => {
+    const claim = jest.fn();
+    const store = {
+      claim,
+      complete: jest.fn(),
+      fail: jest.fn(),
+      release: jest.fn(),
+    } as unknown as SendIdempotencyService;
+    const interceptor = new SendIdempotencyInterceptor(store);
+    const wideBody = Object.fromEntries(Array.from({ length: MAX_BODY_OBJECT_KEYS + 1 }, (_, i) => [`k${i}`, i]));
+    const context = {
+      getType: () => 'http',
+      getHandler: () => ({ name: 'sendText' }),
+      switchToHttp: () => ({
+        getRequest: () => ({
+          headers: { 'idempotency-key': 'wide-key-1' },
+          params: { sessionId: 'sess-1' },
+          body: wideBody,
+        }),
+        getResponse: () => ({ setHeader: jest.fn() }),
+      }),
+    } as unknown as ExecutionContext;
+
+    await expect(interceptor.intercept(context, { handle: () => of({ ok: true }) })).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(claim).not.toHaveBeenCalled();
   });
 });

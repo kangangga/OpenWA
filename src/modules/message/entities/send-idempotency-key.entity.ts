@@ -4,30 +4,33 @@ import { DateTransformer } from '../../../common/transformers/date.transformer';
 
 /**
  * The lifecycle of one `Idempotency-Key` claim on a send route:
- *  - 'pending'   - the request holding the key is running (or the node died while it ran).
+ *  - 'claimed'   - the request holding the key has not handed its message to the engine yet. Past the stale window
+ *                  another request takes the key over, since nothing can have been sent.
+ *  - 'pending'   - the request holding the key is running and may have reached the engine (or the node died while
+ *                  it ran). A node that predates 'claimed' writes this for the whole send.
  *  - 'completed' - the send succeeded; `responseBody` is replayed to every retry with the same key.
  *  - 'failed'    - the send failed in a way that does not say whether WhatsApp got the message (an
  *                  engine error or timeout). The key stays taken so a retry cannot send it twice.
- * A refusal before the engine call deletes the row, so the client may retry with the same key.
+ * A failure before the engine call deletes the row, so the client may retry with the same key.
  * Engine-stage failures keep it taken whatever their HTTP status, including a disconnected socket's 409,
  * unless the engine proves that nothing was sent (see sendFailureProvesNothingSent), which deletes it too.
  */
-export type SendIdempotencyState = 'pending' | 'completed' | 'failed';
+export type SendIdempotencyState = 'claimed' | 'pending' | 'completed' | 'failed';
 
 /**
  * One `Idempotency-Key` a client sent on a send route, kept for SEND_IDEMPOTENCY_TTL (24 h) so a
  * retry after a timeout or a dropped connection replays the first answer instead of sending the
  * message again. Opt-in per request: a send without the header never touches this table.
  *
- * UNIQUE(sessionId, idempotencyKey) is the claim: the insert that wins it runs the send, every other
- * request with the pair reads the row. It holds across nodes sharing one database, because the claim
- * is the insert itself rather than a read followed by a write.
+ * UNIQUE(sessionId, apiKeyId, idempotencyKey) is the claim: the insert that wins it runs the send,
+ * every other request with the tuple reads the row. It holds across nodes sharing one database,
+ * because the claim is the insert itself rather than a read followed by a write.
  *
  * Lives on the `data` connection (auto-loaded by the message entity glob). Not exported by
  * `GET /infra/export-data`: a key outlives its purpose within a day.
  */
 @Entity('send_idempotency_keys')
-@Index('UQ_send_idempotency_keys_session_key', ['sessionId', 'idempotencyKey'], { unique: true })
+@Index('UQ_send_idempotency_keys_session_apikey_key', ['sessionId', 'apiKeyId', 'idempotencyKey'], { unique: true })
 @Index('IDX_send_idempotency_keys_expiresAt', ['expiresAt'])
 export class SendIdempotencyKey {
   @PrimaryGeneratedColumn('uuid')
@@ -35,6 +38,10 @@ export class SendIdempotencyKey {
 
   @Column()
   sessionId!: string;
+
+  /** API key id that claimed this key (or '' when unauthenticated/default). */
+  @Column({ default: '' })
+  apiKeyId!: string;
 
   /** The client's `Idempotency-Key` header value, verbatim (1-255 visible ASCII characters). */
   @Column()

@@ -21,6 +21,7 @@ process.env.MEDIA_DOWNLOAD_ENABLED = 'false';
 const require = createRequire(import.meta.url);
 const lib = await import('@whiskeysockets/baileys');
 const { BaileysEvents } = require('../../dist/engine/adapters/baileys-events.js');
+const { BaileysHistory } = require('../../dist/engine/adapters/baileys-history.js');
 const { ConcurrencyLimiter } = require('../../dist/common/utils/concurrency-limiter.js');
 const { baileysMessageText, extractBaileysBody } = require('../../dist/engine/adapters/baileys-message-mapper.js');
 
@@ -192,6 +193,57 @@ test('a delete for everyone reaches the revoked callback', async () => {
 
 // pollCreationMessageV4 wraps a whole message that the library's normalizeMessageContent does not open, and
 // pollCreationMessageV5 adds quiz fields. Both come from the proto schema; no live capture of either exists.
+test('the first message from a Click-to-WhatsApp ad, read from its wire bytes, carries its attribution and no bytes', async () => {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const contextInfo = {
+    ctwaSignals: 'all,all',
+    conversionData: bytes,
+    ctwaPayload: bytes,
+    externalAdReply: {
+      title: 'Example Ad · Summer Sale',
+      sourceType: 'ad',
+      sourceId: '120000000000000001',
+      sourceUrl: 'https://fb.me/EXAMPLE',
+      sourceApp: 'facebook',
+      mediaType: lib.proto.ContextInfo.ExternalAdReplyInfo.MediaType.IMAGE,
+      ctwaClid: 'ExampleClickId',
+      showAdAttribution: true,
+      thumbnail: bytes,
+    },
+    conversionSource: 'FB_Ads',
+    entryPointConversionSource: 'ctwa_ad',
+  };
+  const { kind, payload } = await deliver(
+    inbound('AD1', { extendedTextMessage: { text: "Hi, I'd like more information", contextInfo } }),
+    { wire: true },
+  );
+  assert.equal(kind, 'message');
+  // deepEqual: a member WhatsApp left unset (a decoded default such as '' or false) must not appear.
+  assert.deepEqual(payload.adReferral, {
+    sourceType: 'ad',
+    sourceId: '120000000000000001',
+    sourceUrl: 'https://fb.me/EXAMPLE',
+    sourceApp: 'facebook',
+    title: 'Example Ad · Summer Sale',
+    mediaType: 'image',
+    ctwaClid: 'ExampleClickId',
+    showAdAttribution: true,
+    conversionSource: 'FB_Ads',
+    entryPointConversionSource: 'ctwa_ad',
+  });
+});
+
+test('a rich link preview, read from its wire bytes, carries no ad attribution', async () => {
+  const contextInfo = {
+    externalAdReply: { title: 'Example page', sourceUrl: 'https://example.com/page', mediaType: 1 },
+  };
+  const { payload } = await deliver(
+    inbound('AD2', { extendedTextMessage: { text: 'https://example.com/page', contextInfo } }),
+    { wire: true },
+  );
+  assert.equal(payload.adReferral, undefined);
+});
+
 const POLL = {
   name: 'Lunch?',
   options: [{ optionName: 'Rice' }, { optionName: 'Noodles' }],
@@ -222,6 +274,24 @@ for (const [label, message] of [
   });
 }
 
+test('a scheduled message that is still sealed does not reach onMessage', async () => {
+  const hold = setTimeout(() => undefined, 3000);
+  const { kind } = await deliver(
+    inbound('SCHED-1', {
+      conditionalRevealMessage: {
+        revealKeyId: 'rk1',
+        encIv: Buffer.alloc(12, 2),
+        encPayload: Buffer.alloc(16, 1),
+        conditionalRevealMessageType:
+          lib.proto.Message.ConditionalRevealMessage.ConditionalRevealMessageType.SCHEDULED_MESSAGE,
+      },
+    }),
+    { wire: true },
+  );
+  clearTimeout(hold);
+  assert.equal(kind, 'none');
+});
+
 test('a poll vote does not reach onMessage', async () => {
   // deliver's settle timer is unref'd, so hold the event loop open until it fires.
   const hold = setTimeout(() => undefined, 3000);
@@ -237,6 +307,42 @@ test('a poll vote does not reach onMessage', async () => {
   );
   clearTimeout(hold);
   assert.equal(kind, 'none');
+});
+
+test('an audioStickerMessage unwraps to a sticker with context metadata from wire bytes', async () => {
+  const sticker = {
+    url: 'https://mmg.whatsapp.net/m1/v/t24/audio-sticker',
+    directPath: '/m1/v/t24/audio-sticker',
+    mimetype: 'image/webp',
+    fileLength: 612242,
+    isAnimated: true,
+    contextInfo: { isForwarded: true, forwardingScore: 2 },
+  };
+  const { kind, payload } = await deliver(
+    inbound(
+      'AS1',
+      { audioStickerMessage: { message: { stickerMessage: sticker } } },
+      { remoteJid: '120363251588904778@newsletter' },
+    ),
+    { wire: true },
+  );
+  assert.equal(kind, 'message');
+  assert.equal(payload.type, 'sticker');
+  assert.equal(payload.media?.omitted, true);
+  assert.equal(payload.media?.mimetype, 'image/webp');
+  assert.equal(payload.media?.sizeBytes, 612242);
+  assert.equal(payload.isForwarded, true);
+  assert.equal(payload.forwardingScore, 2);
+
+  const nested = await deliver(
+    inbound('AS2', {
+      ephemeralMessage: { message: { audioStickerMessage: { message: { stickerMessage: sticker } } } },
+    }),
+    { wire: true },
+  );
+  assert.equal(nested.kind, 'message');
+  assert.equal(nested.payload.type, 'sticker');
+  assert.equal(nested.payload.media?.mimetype, 'image/webp');
 });
 
 test('a group message from an @lid participant names its author and flags the lid sender', async () => {
@@ -275,3 +381,73 @@ for (const [label, message] of [
     assert.equal(baileysMessageText(decoded), expected);
   });
 }
+
+/** What the adapter hands the session of a history chunk the library read off the wire. */
+async function captured(records) {
+  const { HistorySync } = lib.proto;
+  const chunk = HistorySync.fromObject({
+    syncType: 'RECENT',
+    conversations: [
+      {
+        id: records[0].key.remoteJid,
+        messages: records.map(message => ({ message: { messageTimestamp: 1_700_000_000, ...message } })),
+      },
+    ],
+  });
+  const { messages } = lib.processHistoryMessage(HistorySync.decode(HistorySync.encode(chunk).finish()));
+  const handed = [];
+  const noop = () => undefined;
+  const history = new BaileysHistory({
+    logger: silent,
+    toNeutralJid: jid => jid.replace('@s.whatsapp.net', '@c.us'),
+    normalizedSelfJid: () => SELF,
+    loadLib: () => Promise.resolve(lib),
+    extractEphemeralDuration: noop,
+    recordMessage: noop,
+    recordMessageEdit: noop,
+    upsertContacts: noop,
+    applyHistoryRevoke: target => Promise.resolve(target),
+    getOnHistoryMessages: () => batch => void handed.push(...batch),
+  });
+  await history.captureHistoryMessages(messages);
+  return handed;
+}
+
+for (const [where, wrap] of [
+  ['', message => message],
+  [' in an envelope', message => ({ editedMessage: { message } })],
+])
+  test(`a message edited before the link${where} is handed over under its own id, as it reads now`, async () => {
+    const [message] = await captured([
+      {
+        key: { remoteJid: GROUP, fromMe: false, id: 'EDIT', participant: LID },
+        message: wrap({
+          protocolMessage: {
+            type: 'MESSAGE_EDIT',
+            key: { remoteJid: GROUP, fromMe: true, id: 'FIRST' },
+            editedMessage: { extendedTextMessage: { text: 'second' } },
+            timestampMs: 1_700_000_300_000,
+          },
+        }),
+      },
+    ]);
+    const { id, body, type, fromMe, author, timestamp, edited } = message;
+    assert.deepEqual(
+      { id, body, type, fromMe, author, timestamp, edited },
+      { id: 'FIRST', body: 'second', type: 'text', fromMe: false, author: LID, timestamp: 1_700_000_000, edited: true },
+    );
+  });
+
+for (const [mark, key] of [
+  ['REVOKE', { remoteJid: PEER, fromMe: true }],
+  ['ADMIN_REVOKE', { remoteJid: GROUP, fromMe: false, participant: LID }],
+])
+  test(`a history message marked ${mark} is handed over as the deleted message it names`, async () => {
+    const handed = await captured([
+      { key: { ...key, id: 'DELETION' }, messageStubType: mark, messageStubParameters: ['FIRST', PEER] },
+    ]);
+    assert.deepEqual(
+      handed.map(({ id, type, body, fromMe }) => [id, type, body, fromMe]),
+      [['FIRST', 'revoked', '', key.fromMe]],
+    );
+  });

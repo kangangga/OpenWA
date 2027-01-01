@@ -22,7 +22,7 @@ Every request carries the key in the `X-API-Key` header — REST auth is **heade
 
 ### Responses
 
-Responses are the **raw payload** — no `{ success, data }` envelope. A resource route returns the object directly; most list routes return a bare JSON array, and the object-shaped ones are messages (`{ messages, total, unknownTimestampTotal? }`), status (`{ statuses }`), search (`{ hits, total, tookMs, provider }`), catalog products (`{ products, pagination }`) and audit (`{ data, total }`). Errors return the NestJS default shape `{ "statusCode", "message", "error" }`. Add `Content-Type: application/json` only when sending a body.
+Responses are the **raw payload** — no `{ success, data }` envelope. A resource route returns the object directly; most list routes return a bare JSON array, and the object-shaped ones are messages (`{ messages, total, unknownTimestampTotal? }`), status (`{ statuses }`), search (`{ hits, total, tookMs, provider }`), catalog products (`{ products, pagination }`) and audit (`{ data, total }`). Errors return `{ "statusCode", "message", "error"? }`, where `error` is optional, unless a route defines its own error body (the readiness probe's `503` is `{ "status", "details" }`, some plugin ingress rejections use a short plain-text body and `/mcp` transport errors, with its `405` for `GET` and `DELETE`, use a JSON-RPC error); a DTO validation `400` with detail disabled (the production default) returns `{ "statusCode": 400, "message": "Bad Request" }` without it, as described in [Error Response](./06-api-specification.md#error-response). Add `Content-Type: application/json` only when sending a body.
 
 ### Sections
 
@@ -112,7 +112,7 @@ proxy **must be a real, reachable host**; an unreachable value silently blocks t
 (no QR is ever delivered): on whatsapp-web.js `POST /api/sessions/:sessionId/start` returns `504`
 after ~30s; on Baileys the start succeeds and the session keeps retrying.
 
-Setting `proxyUrl` requires an unscoped ADMIN key; any other key gets `403`.
+Setting `proxyUrl` requires an unscoped ADMIN key not blocked from `sessions:proxy`; any other key gets `403`.
 
 ```bash
 curl -X POST "$BASE/api/sessions" \
@@ -221,9 +221,9 @@ curl "$BASE/api/sessions/8f3c2b1a-9d4e-4c7a-8b2f-1e6d5a4c3b2a/presence/123456789
 
 Set the account's OWN global presence — appear online or offline (OPERATOR, both engines). A
 successful call is re-applied once each time that engine's connection opens, including a Baileys
-transient reconnect. It is dropped whenever the gateway replaces the engine (stop, restart, reconnect
-recovery, watchdog recycle, takeover), so re-issue it after `session.status` reports `ready`. On
-Baileys a `409` on a ready session means the push name has not synced yet and nothing was sent.
+transient reconnect, and when the account's push name changes. It is dropped whenever the gateway replaces
+the engine (stop, restart, reconnect recovery, watchdog recycle, takeover), so re-issue it after
+`session.status` reports `ready`.
 
 ```bash
 curl -X PUT "$BASE/api/sessions/8f3c2b1a-9d4e-4c7a-8b2f-1e6d5a4c3b2a/presence" \
@@ -263,7 +263,7 @@ curl -X POST "$BASE/api/sessions/8f3c2b1a-9d4e-4c7a-8b2f-1e6d5a4c3b2a/chats/unre
 Delete every message in a chat, keeping the chat.
 
 ```bash
-curl -X DELETE "$BASE/api/sessions/8f3c2b1a-9d4e-4c7a-8b2f-1e6d5a4c3b2a/chats/1234567890-123@g.us/messages" \
+curl -X DELETE "$BASE/api/sessions/8f3c2b1a-9d4e-4c7a-8b2f-1e6d5a4c3b2a/chats/120363401234567890@g.us/messages" \
   -H "X-API-Key: $API_KEY"
 ```
 
@@ -274,7 +274,7 @@ Archive or unarchive a chat.
 ```bash
 curl -X POST "$BASE/api/sessions/8f3c2b1a-9d4e-4c7a-8b2f-1e6d5a4c3b2a/chats/archive" \
   -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
-  -d '{"chatId":"1234567890-123@g.us","archive":true}'
+  -d '{"chatId":"120363401234567890@g.us","archive":true}'
 ```
 
 #### POST /api/sessions/:sessionId/chats/mute
@@ -284,7 +284,7 @@ Mute a chat until an epoch-**milliseconds** timestamp (at most `9007199254740991
 ```bash
 curl -X POST "$BASE/api/sessions/8f3c2b1a-9d4e-4c7a-8b2f-1e6d5a4c3b2a/chats/mute" \
   -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
-  -d '{"chatId":"1234567890-123@g.us","muteUntil":1800000000000}'
+  -d '{"chatId":"120363401234567890@g.us","muteUntil":4102444800000}'
 ```
 
 #### POST /api/sessions/:sessionId/chats/pin
@@ -294,7 +294,7 @@ Pin a chat to the top of the list, or unpin it (OPERATOR). WhatsApp allows at mo
 ```bash
 curl -X POST "$BASE/api/sessions/8f3c2b1a-9d4e-4c7a-8b2f-1e6d5a4c3b2a/chats/pin" \
   -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" \
-  -d '{"chatId":"1234567890-123@g.us","pin":true}'
+  -d '{"chatId":"120363401234567890@g.us","pin":true}'
 ```
 
 #### POST /api/sessions/:sessionId/chats/delete
@@ -305,7 +305,7 @@ Delete a chat from the chat list (OPERATOR).
 curl -X POST "$BASE/api/sessions/8f3c2b1a-9d4e-4c7a-8b2f-1e6d5a4c3b2a/chats/delete" \
   -H "X-API-Key: $API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{ "chatId": "1234567890-123@g.us" }'
+  -d '{ "chatId": "120363401234567890@g.us" }'
 ```
 
 #### POST /api/sessions/:sessionId/chats/typing
@@ -361,7 +361,7 @@ curl "$BASE/api/sessions/$SESSION_ID/messages/628123456789@c.us/true_62812345678
 
 #### POST /api/sessions/:sessionId/messages/vote-poll
 
-Vote on a poll (whatsapp-web.js only).
+Vote on a poll. On Baileys, in one-to-one chats and groups only.
 
 ```bash
 curl -X POST "$BASE/api/sessions/$SESSION_ID/messages/vote-poll" \
@@ -408,6 +408,16 @@ curl "$BASE/api/sessions/$SESSION_ID/messages/628123456789@c.us/true_62812345678
   -H "X-API-Key: $API_KEY" -o media.bin
 ```
 
+#### POST /api/sessions/:sessionId/messages/:chatId/:messageId/media
+
+Fetch the file of an older message from WhatsApp and store it, after which the `GET` above serves it. Answers
+`{ mimetype, sizeBytes, filename, fetched }`, with `fetched: false` when the file was stored already.
+
+```bash
+curl -X POST "$BASE/api/sessions/$SESSION_ID/messages/628123456789@c.us/true_628123456789@c.us_3EB0ABCD/media" \
+  -H "X-API-Key: $API_KEY"
+```
+
 #### GET /api/sessions/:sessionId/messages/batch/:batchId
 
 Get the status and progress of a bulk batch.
@@ -448,6 +458,17 @@ curl -X POST "$BASE/api/sessions/$SESSION_ID/messages/send-image" \
   -H "X-API-Key: $API_KEY" \
   -H "Content-Type: application/json" \
   -d '{ "chatId": "628123456789@c.us", "url": "https://example.com/image.jpg", "caption": "Check out this image!" }'
+```
+
+#### POST /api/sessions/:sessionId/messages/send-album
+
+Send 2 to 30 photos as one album, each by URL or base64, with its own caption, to a contact or a group. Baileys only. If it answers `409` `ALBUM_PARTIALLY_SENT`, check the chat instead of sending the whole album again.
+
+```bash
+curl -X POST "$BASE/api/sessions/$SESSION_ID/messages/send-album" \
+  -H "X-API-Key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "chatId": "628123456789@c.us", "items": [ { "url": "https://example.com/front.jpg", "caption": "Front" }, { "url": "https://example.com/back.jpg" } ] }'
 ```
 
 #### POST /api/sessions/:sessionId/messages/send-video
@@ -734,7 +755,7 @@ curl -X GET "$BASE/api/sessions/$SESSION_ID/groups/120363021234567890@g.us/invit
 
 #### POST /api/sessions/:sessionId/groups
 
-Create a new group with an initial set of participants (OPERATOR). Baileys only: whatsapp-web.js answers `501`.
+Create a new group with an initial set of participants (OPERATOR). On whatsapp-web.js a participant whose privacy settings refuse the add is left out and not invited, as on Baileys.
 
 ```bash
 curl -X POST "$BASE/api/sessions/$SESSION_ID/groups" \
@@ -1117,7 +1138,8 @@ curl -X POST "$BASE/api/sessions/$SESSION_ID/status/send-video" \
 ```bash
 # Post a voice-note status (OPERATOR). WhatsApp only plays Ogg/Opus — neither engine
 # transcodes, so convert first via media/convert/voice and post the base64 it returns.
-# `recipients` (the viewer allow-list) is honored on Baileys only. There is no `caption`.
+# `recipients` (the viewer allow-list) is for Baileys, which requires it. Leave it out on
+# whatsapp-web.js, which refuses it with 501. There is no `caption`.
 curl -X POST "$BASE/api/sessions/$SESSION_ID/status/send-voice" \
   -H "X-API-Key: $API_KEY" \
   -H "Content-Type: application/json" \
@@ -1487,7 +1509,7 @@ curl "$BASE/api/infra/export-data" \
 
 #### POST /api/infra/import-data
 
-Replace all Data DB rows with a prior export (destructive, all-or-nothing). Every one of the 16 migration tables is emptied first, so a key you omit restores **empty** rather than untouched — send a body produced by `GET /api/infra/export-data`, not a hand-built subset. All 16 keys are shown below for that reason.
+Replace all Data DB rows with a prior export (destructive, all-or-nothing). Every one of the 18 migration tables is emptied first, so a key you omit restores **empty** rather than untouched; send a body produced by `GET /api/infra/export-data`, not a hand-built subset. All 18 keys are shown below for that reason.
 
 ```bash
 curl -X POST "$BASE/api/infra/import-data" \
@@ -1496,10 +1518,10 @@ curl -X POST "$BASE/api/infra/import-data" \
   -d '{
     "tables": {
       "sessions": [ { "id": "s1", "name": "main", "status": "ready", "phone": "15551234567", "pushName": "Me", "config": {}, "proxyUrl": null, "proxyType": null, "connectedAt": "2026-06-25T00:00:00.000Z", "lastActiveAt": "2026-06-25T00:00:00.000Z", "createdAt": "2026-06-25T00:00:00.000Z", "updatedAt": "2026-06-25T00:00:00.000Z" } ],
-      "webhooks": [], "messages": [], "messageBatches": [], "templates": [], "baileysStoredMessages": [],
+      "webhooks": [], "messages": [], "messageBatches": [], "messageBatchResults": [], "templates": [], "baileysStoredMessages": [],
       "lidMappings": [], "chatStates": [], "pluginInstances": [], "conversationMappings": [], "ingressEvents": [],
       "webhookDeliveryFailures": [], "webhookOutboxEvents": [], "integrationDeliveryFailures": [], "statusUpdates": [],
-      "automationRules": []
+      "automationRules": [], "pacingChatSpellings": []
     }
   }'
 ```
@@ -1563,7 +1585,8 @@ curl "$BASE/api/plugins/chat-flow" \
 #### GET /api/plugins/:id/config-ui
 
 Fetch a plugin's sandboxed config-UI HTML. The dashboard renders it in an opaque-origin iframe,
-uses a `postMessage` bridge for config, and retains any schema form as a fallback.
+uses a `postMessage` bridge for config, shows this editor alone in place of the generated schema form, and shows an
+error when the bridge does not initialize within 5 s.
 
 ```bash
 curl "$BASE/api/plugins/chat-flow/config-ui" \

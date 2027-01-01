@@ -3,10 +3,12 @@ import { InternalServerErrorException } from '@nestjs/common';
 import { Contact } from '../interfaces/whatsapp-engine.interface';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
-import { parseWaId, userPart } from '../identity/wa-id';
+import { RecipientUnreachableError } from '../../common/errors/recipient-unreachable.error';
+import { canBePhoneNumber, parseWaId, phoneDigits, userPart, whatsappWebBuildsWid } from '../identity/wa-id';
 import { readWid, type SerializedWid } from '../types/whatsapp-web-js.types';
-import { type WwebjsEngineHost, rethrowIfNavigation, withPage } from './wwebjs-host';
+import { type WwebjsEngineHost, navigationsSeen, rethrowIfNavigation, withPage, withPageWrite } from './wwebjs-host';
 import { isProtocolTimeout } from './wwebjs-lifecycle';
+import { type EvaluatePage } from './wwebjs-page-writes';
 
 /** The raw whatsapp-web.js contact element type, kept local so the wwebjs `Contact` type never leaks. */
 type RawWwebjsContact = Awaited<ReturnType<Client['getContacts']>>[number];
@@ -104,6 +106,53 @@ export function readCurrentLid(phoneId: string): string | null {
 }
 
 /**
+ * Ask WhatsApp IN-PAGE for a profile picture, with the calls `Client.getProfilePicUrl` makes. The page answers the status
+ * of a failed lookup as a record instead of throwing it: with an empty tag and a time when there is no picture or it is
+ * hidden from this account (401, 404), and with neither, only marked by `stale` or `eurlStale`, for a rate limit or any
+ * other status, which says nothing about the picture. The library reads the address alone, so both were "no picture".
+ * `require` is read before the helper of the library, so that a document that is still loading fails with the text a
+ * reload is known by. WhatsApp answers some ids not at all (an id no account has, its own account `0@c.us`), which is
+ * `'unanswered'` after `timeoutMs`. Self-contained, since Puppeteer ships it to the page as source.
+ */
+export async function readPictureInPage(id: string, timeoutMs: number): Promise<{ url?: string } | 'unanswered'> {
+  type Picture = { eurl?: string | null; tag?: string; timestamp?: number; stale?: boolean; eurlStale?: boolean };
+  const w = window as unknown as {
+    require: (m: 'WAWebContactProfilePicThumbBridge') => {
+      requestProfilePicFromServer: (chat: unknown) => Promise<Picture | undefined>;
+    };
+    WWebJS: { getChat: (id: string) => Promise<unknown> };
+  };
+  const bridge = w.require('WAWebContactProfilePicThumbBridge');
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'unanswered'>(resolve => {
+    timer = setTimeout(() => resolve('unanswered'), timeoutMs);
+  });
+  try {
+    const lookup = (async () => bridge.requestProfilePicFromServer(await w.WWebJS.getChat(id)))();
+    const picture = await Promise.race([lookup, late]);
+    if (picture === 'unanswered') return picture;
+    if (picture?.eurl) return { url: picture.eurl };
+    const marked = picture?.stale !== undefined || picture?.eurlStale !== undefined;
+    return marked && picture?.tag === undefined && picture?.timestamp === undefined ? 'unanswered' : {};
+  } catch (err) {
+    const failure = err as { name?: unknown; status?: unknown } | undefined;
+    if (failure?.name !== 'ServerStatusCodeError') throw err;
+    return failure.status === 401 || failure.status === 404 ? {} : 'unanswered';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * How long WhatsApp may take to answer one picture lookup, the wait of the Baileys lookup. A phone id that got no
+ * answer is asked once more by its LID, so its request can take this twice.
+ */
+export const PICTURE_LOOKUP_MS = 30_000;
+
+/** WhatsApp gave no answer to a picture lookup. Not an HTTP exception, so a page reload under the call stays a 409. */
+class PictureLookupUnanswered extends Error {}
+
+/**
  * Contact operations extracted from WhatsAppWebJsAdapter. The adapter keeps the public methods as
  * thin forwarders and injects the shared host surface (./wwebjs-host) via closures, so the delegate
  * never touches lifecycle state directly.
@@ -186,6 +235,7 @@ export class WwebjsContacts {
     let raw: RawWwebjsContact[];
     let unreadable: number;
     let firstError: string | undefined;
+    const since = navigationsSeen(this.host);
     try {
       // A direct in-page walk that yields so the liveness probe is not starved (see readLeanContacts,
       // #1501), instead of whatsapp-web.js's atomic client.getContacts(). The projected rows are a
@@ -197,7 +247,7 @@ export class WwebjsContacts {
       unreadable = read?.failed ?? 0;
       firstError = read?.firstError;
     } catch (error) {
-      rethrowIfNavigation(this.host, error);
+      rethrowIfNavigation(this.host, error, since);
       // A dead page surfaces here as a raw Puppeteer error; convert it to the documented transport
       // failure the way wwebjs-chats.ts does, so a transport death answers 503 instead of a bare 500.
       if (this.host.isPageTransportError(error)) {
@@ -250,11 +300,12 @@ export class WwebjsContacts {
 
   async getContactById(contactId: string): Promise<Contact | null> {
     this.host.ensureReady();
+    const since = navigationsSeen(this.host);
     try {
       const contact = await this.client().getContactById(contactId);
       return this.toContact(contact);
     } catch (error) {
-      rethrowIfNavigation(this.host, error);
+      rethrowIfNavigation(this.host, error, since);
       // Unlike the avatar lookup, a throw here can legitimately mean the contact is absent:
       // `window.WWebJS.getContact` has no try/catch and reads `contact.isBusiness` straight off
       // `Contact.find`, so an unknown id throws a TypeError on null. Null (→ 404) stays the answer
@@ -280,7 +331,13 @@ export class WwebjsContacts {
    */
   async lookupNumberId(number: string): Promise<string | null> {
     this.host.ensureReady();
-    const numberId = await this.askPage('getNumberId', () => this.client().getNumberId(number));
+    // An id of another kind names no phone, and its digits would ask about some stranger's number.
+    if (number.includes('@') && parseWaId(number).kind !== 'user') return null;
+    // Digits WhatsApp Web makes no id from name no account, and asking would die in the page as a bare 500. The page
+    // builds its id from digits only, so a number is handed on as its digits.
+    const digits = phoneDigits(number);
+    if (!canBePhoneNumber(digits)) return null;
+    const numberId = await this.askPage('getNumberId', () => this.client().getNumberId(digits));
     // Read both property names: a WA Web build that renamed `_serialized` would otherwise make
     // every number look unregistered — and checkNumberExists below reports exactly that.
     return readWid(numberId) ?? null;
@@ -296,7 +353,7 @@ export class WwebjsContacts {
     // it re-resolves to the lid. That read runs a second existence query when the page holds no phone for the
     // lid, so its failure answers the typed number too: the lookup above already settled that the number
     // exists. A session or page that died meanwhile still answers 409 or 503, as every read does.
-    const typed = `${userPart(number).replace(/\D/g, '')}@c.us`;
+    const typed = `${phoneDigits(number)}@c.us`;
     try {
       const phone = await withPage(this.host, 'getNumberId', () => this.resolveContactPhone(wid));
       return phone ? `${phone}@c.us` : typed;
@@ -318,10 +375,11 @@ export class WwebjsContacts {
     // Only a privacy id needs the page. A phone id already carries its number, as it does on Baileys, and handing
     // it to getContactLidAndPhone would run an existence query for that number (the page asks WhatsApp when it
     // holds no LID): the check `GET contacts/check/{number}` reserves for OPERATOR keys, run for any key through
-    // this route. Any other kind names no phone at all.
+    // this route. Any other kind names no phone at all, and the page throws on a privacy id it builds no wid from.
     const parsed = parseWaId(contactId);
-    if (parsed.kind === 'user') return parsed.userPart.replace(/\D/g, '') || null;
-    if (parsed.kind !== 'lid') return null;
+    if (parsed.kind === 'user') return phoneDigits(contactId) || null;
+    const lid = `${parsed.userPart}@lid`;
+    if (parsed.kind !== 'lid' || !whatsappWebBuildsWid(lid)) return null;
     // Queried one id at a time: the batch form is prone to "Evaluation failed" and rate-limiting
     // (whatsapp-web.js #3857/#3969). `pn` is the phone JID (`<digits>@c.us`) when the account knows
     // the mapping. An empty/absent pn RESOLVES to null (a definitive "no mapping" answer); a thrown
@@ -329,7 +387,7 @@ export class WwebjsContacts {
     // evaluation error, rate limit) for "this contact has no phone" and clobber a valid stored
     // mapping with it. The HTTP route that promises null-on-failure swallows at its boundary
     // (contact.service.resolveContactPhone).
-    const [result] = await this.client().getContactLidAndPhone([contactId]);
+    const [result] = await this.client().getContactLidAndPhone([lid]);
     const pn = result?.pn;
     return pn ? pn.replace(/@c\.us$/i, '').replace(/\D/g, '') || null : null;
   }
@@ -340,8 +398,8 @@ export class WwebjsContacts {
    */
   async getContactLid(number: string): Promise<string | null> {
     this.host.ensureReady();
-    const phone = userPart(number).replace(/\D/g, '');
-    if (!phone) return null;
+    const phone = phoneDigits(number);
+    if (!canBePhoneNumber(phone)) return null;
     const [result] = await this.askPage('getContactLid', () => this.client().getContactLidAndPhone([`${phone}@c.us`]));
     const lid = result?.lid;
     return typeof lid === 'string' && parseWaId(lid).kind === 'lid' ? `${userPart(lid)}@lid` : null;
@@ -349,12 +407,12 @@ export class WwebjsContacts {
 
   async upsertContact(contactId: string, firstName: string, lastName = ''): Promise<void> {
     this.host.ensureReady();
-    // wwjs addresses the addressbook entry by PHONE NUMBER, not JID (Client.js:3266). lastName is
+    // wwjs addresses the addressbook entry by PHONE NUMBER, not JID (Client.saveOrEditAddressbookContact). lastName is
     // positional and required there, so an absent one is passed as an empty string rather than
     // undefined, which would land in the page-side payload as the literal string "undefined".
     // syncToAddressbook is left at its default (false): writing to the device addressbook is a
     // heavier, separately-consented action than saving the WhatsApp contact.
-    await withPage(this.host, 'upsertContact', () =>
+    await withPageWrite(this.host, 'upsertContact', () =>
       this.client().saveOrEditAddressbookContact(userPart(contactId), firstName, lastName),
     );
     this.host.logger.debug('Saved addressbook contact', { contactId });
@@ -362,13 +420,40 @@ export class WwebjsContacts {
 
   async deleteContact(contactId: string): Promise<void> {
     this.host.ensureReady();
-    await withPage(this.host, 'deleteContact', () => this.client().deleteAddressbookContact(userPart(contactId)));
+    await withPageWrite(this.host, 'deleteContact', () => this.client().deleteAddressbookContact(userPart(contactId)));
     this.host.logger.debug('Deleted addressbook contact', { contactId });
+  }
+
+  /**
+   * WhatsApp blocks and unblocks a contact by its privacy id, and whatsapp-web.js takes that id from what the
+   * page already holds for the number. For a number the page holds none for (one this session never talked to)
+   * `unblock()` died reading the missing id, a bare TypeError that reached the caller as a 500, and `block()`
+   * handed WhatsApp a contact with no id at all. The library's own lookup asks WhatsApp when the page holds no
+   * id and leaves the answer in the page, so it runs first. A number WhatsApp answers no id for cannot be
+   * blocked or unblocked, and is refused the way Baileys refuses an id it cannot map.
+   */
+  private async requirePrivacyId(contactId: string): Promise<void> {
+    const parsed = parseWaId(contactId);
+    if (parsed.kind !== 'user') return;
+    // Digits that can be no phone number are not asked about: the lookup would die in the page as a bare 500.
+    const [found] = canBePhoneNumber(parsed.userPart)
+      ? await this.client().getContactLidAndPhone([`${parsed.userPart}@c.us`])
+      : [];
+    if (!found?.lid) {
+      // WhatsApp was just asked, so a missing chat is not a cause here, and the send path's advice to message the
+      // number first would not change the answer. Two replies carry no id: no account, and an account with none.
+      throw new RecipientUnreachableError(
+        contactId,
+        `WhatsApp gave no privacy id for ${contactId}, so it cannot be blocked or unblocked. Either the number is ` +
+          'not on WhatsApp, or WhatsApp has not reported an id for it.',
+      );
+    }
   }
 
   async blockContact(contactId: string): Promise<void> {
     this.host.ensureReady();
-    await withPage(this.host, 'blockContact', async () => {
+    await withPageWrite(this.host, 'blockContact', async () => {
+      await this.requirePrivacyId(contactId);
       const contact = await this.client().getContactById(contactId);
       // The contact acts through its own client, which getClient's readiness check never sees again.
       this.host.ensureReady();
@@ -386,13 +471,14 @@ export class WwebjsContacts {
   async getBlockedContacts(): Promise<string[]> {
     this.host.ensureReady();
     const contacts = await this.askPage('getBlockedContacts', () => this.client().getBlockedContacts());
-    const ids = contacts.map(c => readWid(c.id as unknown as SerializedWid)).filter((id): id is string => Boolean(id));
+    const ids = contacts.map(c => readWid(c.id)).filter((id): id is string => Boolean(id));
     return [...new Set(ids)];
   }
 
   async unblockContact(contactId: string): Promise<void> {
     this.host.ensureReady();
-    await withPage(this.host, 'unblockContact', async () => {
+    await withPageWrite(this.host, 'unblockContact', async () => {
+      await this.requirePrivacyId(contactId);
       const contact = await this.client().getContactById(contactId);
       this.host.ensureReady();
       await contact.unblock();
@@ -405,23 +491,24 @@ export class WwebjsContacts {
     // WhatsApp Web keys a migrated contact's chat by its LID, so the lookup by a phone id can come back empty
     // or fail where the LID answers (the Number Checker asks by the phone id its check returned). It is
     // retried once by the LID the page holds; a dead or unanswering page is not retried, and a retry that
-    // gets nothing leaves the first outcome standing.
+    // fails in the page leaves the first outcome standing. One that got no answer says nothing of the picture.
     const byLid = parseWaId(contactId).kind === 'user';
     let url: string | undefined;
+    const since = navigationsSeen(this.host);
     try {
-      url = await this.client().getProfilePicUrl(contactId);
+      url = await this.pictureUrl(contactId);
     } catch (error) {
-      rethrowIfNavigation(this.host, error);
+      rethrowIfNavigation(this.host, error, since);
       const pageDown = this.host.isPageTransportError(error) || isProtocolTimeout(error);
-      const viaLid = byLid && !pageDown ? await this.profilePictureByLid(contactId) : undefined;
+      const viaLid = byLid && !pageDown ? await this.profilePictureByLid(contactId, since) : undefined;
       if (viaLid) return viaLid;
       // Nothing reaching here is a statement about the avatar, so nothing reaching here may become
       // null. Returning null would answer 200 with {"url": null} — byte-identical to the verdict
       // above — and a caller that caches "no avatar" would record absence for a lookup that never
       // produced one. The page throws for two distinct reasons and we cannot tell them apart from
       // the message: `getChat` failing to resolve the contact at all, or the profile-pic bridge
-      // failing. 404 would assert the first; 503 says only that we could not reach an answer, which
-      // is all we know.
+      // failing; pictureUrl throws for a lookup WhatsApp did not answer. 404 would assert the first;
+      // 503 says only that we could not reach an answer, which is all we know.
       //
       // NOTE the Baileys adapter does the OPPOSITE on this same interface method, and correctly:
       // there a no-picture verdict *is* delivered as a throw, so it swallows to null and uses its
@@ -431,25 +518,39 @@ export class WwebjsContacts {
       this.host.logger.warn(`Failed to get profile picture for ${contactId}: ${String(error)}`);
       throw new EngineTransportError(`Could not read the profile picture for ${contactId}: ${String(error)}`);
     }
-    return url || (byLid ? await this.profilePictureByLid(contactId) : undefined) || null;
+    return url || (byLid ? await this.profilePictureByLid(contactId, since) : undefined) || null;
+  }
+
+  /** The address of a picture, or undefined when WhatsApp says this account can see none. */
+  private async pictureUrl(id: string): Promise<string | undefined> {
+    const { pupPage } = this.client() as unknown as { pupPage: EvaluatePage };
+    const picture = await pupPage.evaluate(readPictureInPage, id, PICTURE_LOOKUP_MS);
+    if (picture === 'unanswered') throw new PictureLookupUnanswered('WhatsApp did not answer the lookup');
+    return picture.url;
   }
 
   /**
    * The picture of a phone id looked up by the LID WhatsApp Web holds for it (no query is sent to find one),
    * or undefined when there is no LID or that lookup also gets nothing. A session torn down meanwhile still
-   * answers 409: the client is taken through the readiness check before each page call.
+   * answers 409: the client is taken through the readiness check before each page call. A lookup that got no answer
+   * (WhatsApp gave none, a rate limit among them, or the page died or stalled) is the 503 it is by the phone id, and
+   * a page that navigated since `since` the 409.
    */
-  private async profilePictureByLid(phoneId: string): Promise<string | undefined> {
+  private async profilePictureByLid(phoneId: string, since: number): Promise<string | undefined> {
     try {
-      const page = (
-        this.client() as unknown as { pupPage?: { evaluate: <T>(fn: (id: string) => T, id: string) => Promise<T> } }
-      ).pupPage;
-      const lid = await page?.evaluate(readCurrentLid, phoneId);
-      if (!lid) return undefined;
-      return (await this.client().getProfilePicUrl(lid)) || undefined;
+      const { pupPage } = this.client() as unknown as { pupPage: EvaluatePage };
+      const lid = await pupPage.evaluate(readCurrentLid, phoneId);
+      return lid ? await this.pictureUrl(lid) : undefined;
     } catch (error) {
       if (error instanceof EngineNotReadyError) throw error;
+      rethrowIfNavigation(this.host, error, since);
       this.host.reportIfPageTransportError(error, 'getProfilePicture');
+      const unanswered = error instanceof PictureLookupUnanswered || isProtocolTimeout(error);
+      if (unanswered || this.host.isPageTransportError(error)) {
+        throw new EngineTransportError(
+          `Could not read the profile picture for ${phoneId} by its LID: ${String(error)}`,
+        );
+      }
       this.host.logger.debug('Could not read a profile picture by its LID', { error: String(error) });
       return undefined;
     }

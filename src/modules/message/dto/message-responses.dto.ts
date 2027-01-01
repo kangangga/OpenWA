@@ -313,6 +313,25 @@ export class ChatHistoryMessageDto {
   @ApiPropertyOptional({ type: [String], description: 'WIDs @mentioned in the message.' })
   mentionedIds?: string[];
 
+  @ApiPropertyOptional({
+    description: 'True when the sender forwarded this message rather than writing it. Absent otherwise.',
+    example: true,
+  })
+  isForwarded?: boolean;
+
+  @ApiPropertyOptional({
+    description: 'How many times the message has been forwarded. Set with `isForwarded`.',
+    example: 1,
+  })
+  forwardingScore?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'True when WhatsApp marks the message as written by the AI agent of a WhatsApp Business account. Absent otherwise, which does not say that a person wrote it.',
+    example: true,
+  })
+  isAiGenerated?: boolean;
+
   @ApiPropertyOptional({ type: ChatHistoryCallDto, description: 'Set for `call` messages.' })
   call?: ChatHistoryCallDto;
 
@@ -339,6 +358,13 @@ export class ChatHistoryMessageDto {
 
   @ApiPropertyOptional({ type: ChatHistoryMediaDto })
   media?: ChatHistoryMediaDto;
+
+  @ApiPropertyOptional({
+    description:
+      'Set on a copy of a photo or video, in HD, in another encoding or in the original quality: the id of the message it copies.',
+    example: 'false_628123456789@c.us_3EB0123456789',
+  })
+  hdCopyOf?: string;
 
   @ApiPropertyOptional({ type: ChatHistoryQuotedMessageDto })
   quotedMessage?: ChatHistoryQuotedMessageDto;
@@ -403,4 +429,26 @@ export class MessageReceiptsResponseDto {
 
   @ApiPropertyOptional({ description: 'Number of participants remaining to play', example: 0 })
   playedRemaining?: number;
+}
+
+/** What the route that fetches the file of a message answers; the bytes are served by the media route. */
+export class StoreMessageMediaResponseDto {
+  @ApiProperty({ description: 'The type the sender gave the file.', example: 'image/jpeg' })
+  mimetype!: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Size of the file in bytes. Left out for a file stored already when the storage does not tell its size.',
+    example: 48213,
+  })
+  sizeBytes?: number;
+
+  @ApiPropertyOptional({ description: 'The name the sender gave the file.', example: 'invoice.pdf' })
+  filename?: string;
+
+  @ApiProperty({
+    description: '`true` when the file was fetched from WhatsApp now, `false` when it was stored already.',
+    example: true,
+  })
+  fetched!: boolean;
 }

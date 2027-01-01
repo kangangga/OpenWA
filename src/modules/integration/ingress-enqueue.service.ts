@@ -3,13 +3,16 @@ import { ConfigService } from '@nestjs/config';
 import { InjectQueue } from '@nestjs/bullmq';
 import { JobState, Queue } from 'bullmq';
 import { createHash } from 'crypto';
+import { IsNull, type Repository } from 'typeorm';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
 import { IngressJobData } from '../queue/processors/ingress.processor';
 import { IntegrationDeliveryFailure } from './entities/integration-delivery-failure.entity';
 import { QUEUE_NAMES } from '../queue/queue-names';
 import { producerReady } from '../queue/redis-connection';
 import { createLogger } from '../../common/services/logger.service';
-import { resolveNonNegativeIntEnv } from '../../config/configuration';
+import { isUniqueViolation } from '../../common/utils/db-errors';
+import { isAllSessionsScope } from '../../core/plugins/plugin-activation';
+import { resolveNonNegativeIntEnv, resolvePositiveIntEnv } from '../../config/configuration';
 
 /**
  * Outcome of an enqueue attempt. 'queued' = handed to BullMQ; 'dispatched' = delivered inline; 'failed'
@@ -32,7 +35,7 @@ export type EnqueueOutcome = { outcome: 'queued' | 'dispatched' | 'failed'; erro
  */
 export function resolveIngressJobOptions(): { attempts: number; backoff: { type: 'exponential'; delay: number } } {
   return {
-    attempts: resolveNonNegativeIntEnv(process.env.INGRESS_MAX_ATTEMPTS, 0) || 3,
+    attempts: resolvePositiveIntEnv(process.env.INGRESS_MAX_ATTEMPTS, 3),
     backoff: { type: 'exponential', delay: resolveNonNegativeIntEnv(process.env.INGRESS_RETRY_DELAY_MS, 5000) },
   };
 }
@@ -105,6 +108,76 @@ export function buildIngressDeadLetterRow(data: IngressJobData, error?: string):
 }
 
 /**
+ * Persist an open unclaimed inbound DLQ row without losing payloads on post-dedup-window collisions
+ * or after an instance is rebound to a different session. Returns the newly created row id when a
+ * fresh row was inserted, or undefined when an existing open row for the same session was refreshed.
+ */
+export async function saveOrRefreshOpenDeadLetter(
+  repo: Pick<Repository<IntegrationDeliveryFailure>, 'save' | 'findOne' | 'update'>,
+  row: Partial<IntegrationDeliveryFailure>,
+): Promise<string | undefined> {
+  const MAX_CONFLICT_ATTEMPTS = 3;
+  for (let attempt = 0; attempt < MAX_CONFLICT_ATTEMPTS; attempt++) {
+    try {
+      return (await repo.save(row, { transaction: false }))?.id;
+    } catch (err) {
+      if (!isUniqueViolation(err) || !row.deliveryId) throw err;
+    }
+    if (typeof repo.findOne !== 'function' || typeof repo.update !== 'function') return undefined;
+    const existing = await repo.findOne({
+      where: {
+        direction: row.direction ?? 'inbound',
+        pluginId: row.pluginId,
+        instanceId: row.instanceId,
+        deliveryId: row.deliveryId,
+        redriven: false,
+        claimedAt: IsNull(),
+      },
+    });
+    if (!existing) {
+      // The conflicting row was concurrently claimed or retired; retry inserting ours.
+      continue;
+    }
+    const incomingSession = row.sessionId ?? null;
+    const existingSession = existing.sessionId ?? null;
+    const sameScope = isAllSessionsScope(existingSession)
+      ? isAllSessionsScope(incomingSession)
+      : existingSession === incomingSession;
+    if (!sameScope) {
+      // A prior session binding (concrete or wildcard) left an open DLQ row for this deliveryId;
+      // archive it as redriven so the rebound binding gets its own open redrivable row matching RedriveService.
+      await repo.update(
+        {
+          id: existing.id,
+          redriven: false,
+          claimedAt: IsNull(),
+          sessionId: existingSession === null ? IsNull() : existingSession,
+        },
+        { redriven: true, claimedAt: null },
+      );
+      continue;
+    }
+    const updated = await repo.update(
+      { id: existing.id, redriven: false, claimedAt: IsNull() },
+      {
+        payload: (row.payload ?? existing.payload) as never,
+        lastError: row.lastError ?? existing.lastError,
+        // Strictly advance attempts on refresh so optimistic retirement snapshots
+        // (retireSnapshottedDeadLetters) cannot match and retire a freshly updated DLQ row.
+        attempts: Math.max((existing.attempts ?? 0) + 1, row.attempts ?? 1),
+      },
+    );
+    // If affected === 0, the row was concurrently claimed or retired before our update landed;
+    // loop to re-insert our row instead of silently losing the failed delivery.
+    if (updated?.affected !== 0) {
+      return undefined;
+    }
+  }
+  // Final attempt: let any error propagate so callers retain ingress_events.payload or re-queue.
+  return (await repo.save(row, { transaction: false }))?.id;
+}
+
+/**
  * Shared queue-or-inline enqueue for inbound ingress jobs. Extracted out of IngressService's DI
  * factory (integration.module.ts) so RedriveService can reuse the exact same behavior when replaying
  * DLQ rows: same queue.add args, same inline dispatch-after-persist fallback, same error swallow.
@@ -144,19 +217,24 @@ export class IngressEnqueueService implements OnApplicationBootstrap {
    * is enqueued instead, and IngressProcessor holds it until the plugin is up.
    */
   defersInlineDispatch(pluginId: string): boolean {
-    const queued = this.config.get<boolean>('queue.enabled', false) && !!this.ingressQueue;
-    return !queued && this.loader.isRestorePending(pluginId);
+    return !this.isQueueActive() && this.loader.isRestorePending(pluginId);
+  }
+
+  /** Whether deliveries go through the queue, so that the state of a delivery's job says something about it. */
+  isQueueActive(): boolean {
+    return this.config.get<boolean>('queue.enabled', false) && !!this.ingressQueue;
   }
 
   /**
-   * State of the job an earlier enqueue() of this delivery left in the queue, or undefined when the
-   * queue is off, holds no such job, or cannot answer. add() resolves for a duplicate jobId whatever
-   * state the existing job is in, so a caller replaying under the original jobId must look first: a
+   * State of the job an earlier enqueue() of this delivery left in the queue, undefined when the queue is
+   * off or holds no such job, and 'unreachable' when it could not be asked (Redis down or not yet connected):
+   * the job may well exist, so a caller must not treat that as none. add() resolves for a duplicate jobId
+   * whatever state the existing job is in, so a caller replaying under the original jobId must look first: a
    * retained failed job (removeOnFail keeps it for a day) would silently swallow the replay. When that
    * job failed or is gone, a live or completed re-queued copy (see requeuedJobIds) answers for it: the
    * copy owns the delivery, so neither a replay nor a dead-letter row may stand in for it.
    */
-  async existingJobState(data: IngressJobData, jobId: string): Promise<JobState | undefined> {
+  async existingJobState(data: IngressJobData, jobId: string): Promise<JobState | 'unreachable' | undefined> {
     if (!this.config.get<boolean>('queue.enabled', false) || !this.ingressQueue) return undefined;
     try {
       await producerReady(this.ingressQueue);
@@ -169,8 +247,8 @@ export class IngressEnqueueService implements OnApplicationBootstrap {
       }
       return state === 'unknown' ? undefined : state;
     } catch (err) {
-      // Redis unreachable or not yet connected: enqueue() then takes its own inline fallback, as it would
-      // without the probe.
+      // Redis unreachable or not yet connected. Said as such, because enqueue() would take its inline
+      // fallback and dispatch a delivery whose job is still in Redis.
       this.logger.warn('Ingress job state lookup failed', {
         pluginId: data.pluginId,
         instanceId: data.instanceId,
@@ -178,7 +256,7 @@ export class IngressEnqueueService implements OnApplicationBootstrap {
         error: err instanceof Error ? err.message : String(err),
         action: 'ingress_job_state_lookup_failed',
       });
-      return undefined;
+      return 'unreachable';
     }
   }
 

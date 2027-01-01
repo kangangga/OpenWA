@@ -7,7 +7,8 @@ import { CreateChannelDto } from './dto/create-channel.dto';
 import { MuteChannelDto } from './dto/mute-channel.dto';
 import { DemoteChannelAdminDto } from './dto/demote-channel-admin.dto';
 import { TransferChannelOwnershipDto } from './dto/transfer-channel-ownership.dto';
-import { RequireRole } from '../auth/decorators/auth.decorators';
+import { Capability, RequireRole } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import {
   CHANNEL_INVITE_NOT_FOUND_404,
@@ -26,11 +27,25 @@ const THROTTLED_503 =
   ' On Baileys, also answered when WhatsApp rate-limits or times out the request (code 429 or 408); ' +
   'retry after a pause.';
 
+// On whatsapp-web.js the delete, the mute and the unsubscription are sent in the page, so WhatsApp's own status decides the
+// answer, and none of its retryable statuses can promise the write did not go through: the page sends a delete or a mute
+// up to four times and only the last error surfaces, and an unsubscription is one request whose reply may not have come.
+const WWJS_STATUS_503 =
+  ' On whatsapp-web.js, also when WhatsApp Web reports a timeout, a rate limit or a server error (408, 423, 429 or ' +
+  '5xx): that report does not say whether the operation was applied, so it may or may not have been applied; check ' +
+  'before repeating it.';
+
+// A repeat of a delete meets a channel that is gone once the first one went through; a repeat of an unsubscription, a
+// channel that is no longer followed.
+const WWJS_GONE_403 = ' A repeat of it may meet a channel that is gone, which answers 403.';
+const WWJS_UNFOLLOWED = ' A repeat of it may meet a channel that is no longer followed.';
+
 @ApiTags('channels')
 @Controller('sessions/:sessionId/channels')
 export class ChannelController {
   constructor(private readonly channelService: ChannelService) {}
 
+  @Capability(ApiKeyCapability.CHANNELS_READ)
   @Get()
   @ApiOperation({ summary: 'Get all subscribed channels/newsletters' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -40,11 +55,18 @@ export class ChannelController {
     status: 501,
     description: 'Not supported by the active engine: the Baileys adapter cannot list subscribed channels.',
   })
+  @ApiResponse({
+    status: 503,
+    description:
+      'On whatsapp-web.js, answered when the page died mid-read or WhatsApp Web did not answer within the protocol timeout, ' +
+      'so nothing could be read. Retry shortly.',
+  })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   async findAll(@Param('sessionId') sessionId: string) {
     return this.channelService.getSubscribedChannels(sessionId);
   }
 
+  @Capability(ApiKeyCapability.CHANNELS_READ)
   @Get(':channelId')
   @ApiOperation({ summary: 'Get a specific channel by ID' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -67,12 +89,13 @@ export class ChannelController {
       'the account does not follow, because the lookup scans the subscribed-channel list; the Baileys ' +
       'engine resolves any channel by id.',
   })
-  @ApiResponse({ status: 400, description: 'Session not started' })
+  @ApiResponse({ status: 400, description: 'Session not started, or a malformed channel id' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   async findOne(@Param('sessionId') sessionId: string, @Param('channelId') channelId: string) {
     return this.channelService.getChannelById(sessionId, channelId);
   }
 
+  @Capability(ApiKeyCapability.CHANNELS_READ)
   @Get(':channelId/messages')
   @ApiOperation({ summary: 'Get messages from a channel' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -88,7 +111,13 @@ export class ChannelController {
     status: 501,
     description: 'Not supported by the active engine: the Baileys adapter cannot read channel messages.',
   })
-  @ApiResponse({ status: 400, description: 'Session not started' })
+  @ApiResponse({
+    status: 503,
+    description:
+      'On whatsapp-web.js, answered when the page died mid-read or WhatsApp Web did not answer within the protocol timeout, ' +
+      'so nothing could be read. Retry shortly.',
+  })
+  @ApiResponse({ status: 400, description: 'Session not started, or on whatsapp-web.js a malformed channel id' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: CHANNEL_NOT_FOUND_404 })
   async getMessages(
@@ -102,6 +131,7 @@ export class ChannelController {
     return this.channelService.getChannelMessages(sessionId, channelId, Number.isNaN(parsed) ? undefined : parsed);
   }
 
+  @Capability(ApiKeyCapability.CHANNELS_WRITE)
   @Post()
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.CREATED)
@@ -119,14 +149,21 @@ export class ChannelController {
   @ApiResponse({
     status: 503,
     description:
-      'WhatsApp rate-limited the create (code 429, Baileys); nothing was created, so retrying after a pause is ' +
-      'safe. A timed-out create is not answered 503, because the channel may have been created.',
+      'WhatsApp rate-limited the create (code 429, Baileys); nothing was created, so retrying after a pause is safe.',
+  })
+  @ApiResponse({
+    status: 500,
+    description:
+      'WhatsApp answered the create with a timeout or a server error (code 408 or 5xx), or on whatsapp-web.js with a ' +
+      'rate limit (code 429 or 423), where WhatsApp Web repeats the request by itself and tells only the last answer. ' +
+      'The channel may exist, so check before retrying.',
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   async create(@Param('sessionId') sessionId: string, @Body() dto: CreateChannelDto) {
     return this.channelService.createChannel(sessionId, dto.name, dto.description);
   }
 
+  @Capability(ApiKeyCapability.CHANNELS_WRITE)
   @Post(':channelId/delete')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -143,9 +180,12 @@ export class ChannelController {
   @ApiResponse({
     status: 503,
     description:
-      'WhatsApp did not answer within the request budget — the operation may or may not have applied.' + THROTTLED_503,
+      'WhatsApp did not answer within the request budget — the operation may or may not have applied.' +
+      THROTTLED_503 +
+      WWJS_STATUS_503 +
+      WWJS_GONE_403,
   })
-  @ApiResponse({ status: 400, description: 'Session not started' })
+  @ApiResponse({ status: 400, description: 'Session not started, or a malformed channel id' })
   @ApiResponse({ status: 403, description: 'The engine refused — not found, or this account does not own it' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: CHANNEL_ID_INVALID_404 })
@@ -157,6 +197,7 @@ export class ChannelController {
     return { success: true };
   }
 
+  @Capability(ApiKeyCapability.CHANNELS_WRITE)
   @Post(':channelId/mute')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -171,9 +212,11 @@ export class ChannelController {
   @ApiResponse({
     status: 503,
     description:
-      'WhatsApp did not answer within the request budget — the operation may or may not have applied.' + THROTTLED_503,
+      'WhatsApp did not answer within the request budget — the operation may or may not have applied.' +
+      THROTTLED_503 +
+      WWJS_STATUS_503,
   })
-  @ApiResponse({ status: 400, description: 'Session not started, or validation failed' })
+  @ApiResponse({ status: 400, description: 'Session not started, validation failed, or a malformed channel id' })
   @ApiResponse({ status: 403, description: 'The engine refused' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({
@@ -192,6 +235,7 @@ export class ChannelController {
     return { success: true };
   }
 
+  @Capability(ApiKeyCapability.CHANNELS_WRITE)
   @Post(':channelId/admins/demote')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -210,7 +254,10 @@ export class ChannelController {
     description:
       'WhatsApp did not answer within the request budget — the operation may or may not have applied.' + THROTTLED_503,
   })
-  @ApiResponse({ status: 400, description: 'Session not started, or validation failed' })
+  @ApiResponse({
+    status: 400,
+    description: 'Session not started, validation failed, or a malformed channel or user id',
+  })
   @ApiResponse({ status: 403, description: 'The engine refused — not the owner, or the user is not an admin' })
   @ApiResponse({
     status: 501,
@@ -229,6 +276,7 @@ export class ChannelController {
     return { success: true };
   }
 
+  @Capability(ApiKeyCapability.CHANNELS_WRITE)
   @Post(':channelId/owner/transfer')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -250,7 +298,10 @@ export class ChannelController {
     description:
       'WhatsApp did not answer within the request budget — the transfer may or may not have applied.' + THROTTLED_503,
   })
-  @ApiResponse({ status: 400, description: 'Session not started, or validation failed' })
+  @ApiResponse({
+    status: 400,
+    description: 'Session not started, validation failed, or a malformed channel or user id',
+  })
   @ApiResponse({
     status: 403,
     description:
@@ -275,23 +326,12 @@ export class ChannelController {
     return { success: true };
   }
 
+  @Capability(ApiKeyCapability.CHANNELS_WRITE)
   @Post('subscribe')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Subscribe to a channel using invite code' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      properties: {
-        inviteCode: {
-          type: 'string',
-          description: 'Channel invite code (from channel link)',
-          example: 'ABC123xyz',
-        },
-      },
-      required: ['inviteCode'],
-    },
-  })
+  @ApiBody({ type: SubscribeChannelDto })
   @ApiResponse({ status: 201, description: 'Successfully subscribed to channel', type: ChannelDto })
   @ApiResponse({
     status: 503,
@@ -310,6 +350,7 @@ export class ChannelController {
     return this.channelService.subscribeToChannel(sessionId, body.inviteCode);
   }
 
+  @Capability(ApiKeyCapability.CHANNELS_WRITE)
   @Delete(':channelId')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Unsubscribe from a channel' })
@@ -319,9 +360,12 @@ export class ChannelController {
   @ApiResponse({
     status: 503,
     description:
-      'WhatsApp did not answer within the request budget — the operation may or may not have applied.' + THROTTLED_503,
+      'WhatsApp did not answer within the request budget — the operation may or may not have applied.' +
+      THROTTLED_503 +
+      WWJS_STATUS_503 +
+      WWJS_UNFOLLOWED,
   })
-  @ApiResponse({ status: 400, description: 'Session not started' })
+  @ApiResponse({ status: 400, description: 'Session not started, or a malformed channel id' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 403, description: ENGINE_REFUSED_403 })
   @ApiResponse({ status: 404, description: CHANNEL_ID_INVALID_404 })

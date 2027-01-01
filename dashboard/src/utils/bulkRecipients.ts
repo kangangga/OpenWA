@@ -1,4 +1,4 @@
-import { normalizePhoneText } from './phone.ts';
+import { normalizePhoneDigits, normalizePhoneText } from './phone.ts';
 
 // The backend caps a bulk batch at 100 messages (ArrayMaxSize on SendBulkMessageDto).
 export const BULK_MAX_RECIPIENTS = 100;
@@ -59,10 +59,12 @@ const MAX_PHONE_DIGITS = 15;
  */
 const CHAT_ID = /^[0-9][0-9:-]*@(c\.us|g\.us|s\.whatsapp\.net|lid|newsletter|broadcast)$/i;
 
+const LINE_ENDINGS = /\r\n?|\n/;
+
 export function parseBulkRecipients(text: string): string[] {
   const seen = new Set<string>();
   // Folded before the split, so a list in the digits and the commas of another script is split as it reads.
-  for (const rawLine of normalizePhoneText(text).split(/\r\n?|\n/)) {
+  for (const rawLine of normalizePhoneText(text).split(LINE_ENDINGS)) {
     // Split into fields before anything else. The button offers `.csv`, and a row with more than one
     // column used to have its columns' digits CONCATENATED by the strip below: `1,628123456789`
     // became `1628123456789@c.us`, a different number that looks entirely plausible in the
@@ -75,10 +77,25 @@ export function parseBulkRecipients(text: string): string[] {
         if (CHAT_ID.test(id)) seen.add(id);
         continue;
       }
-      let digits = field.replace(/[^0-9]/g, '');
-      if (digits.startsWith('00') && digits.length >= 12) digits = digits.slice(2);
+      const digits = normalizePhoneDigits(field);
       if (digits.length >= MIN_PHONE_DIGITS && digits.length <= MAX_PHONE_DIGITS) seen.add(`${digits}@c.us`);
     }
   }
   return [...seen];
+}
+
+/**
+ * How many lines give no recipient, such as a number that is too short or two numbers with a space between them. Not
+ * counted are a line without a letter or a digit, and the header of a list: words alone, on top or below such a line.
+ */
+export function countLinesLeftOut(text: string): number {
+  let count = 0;
+  let onTop = true;
+  for (const line of normalizePhoneText(text).split(LINE_ENDINGS)) {
+    const empty = !/[\p{L}\p{N}@]/u.test(line);
+    const header = onTop && !/[0-9@]/.test(line);
+    if (!empty && !header && parseBulkRecipients(line).length === 0) count++;
+    onTop = empty;
+  }
+  return count;
 }

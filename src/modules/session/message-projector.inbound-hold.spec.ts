@@ -74,7 +74,7 @@ describe('MessageProjector holding inbound messages (PostgreSQL)', () => {
   let hookManager: { execute: jest.Mock };
   let webhookService: { dispatch: jest.Mock };
   let eventsGateway: Record<string, jest.Mock>;
-  let statusStore: { ingest: jest.Mock };
+  let statusStore: { ingest: jest.Mock; removeRevoked: jest.Mock };
   let engines: EngineRegistry;
   let engine: IWhatsAppEngine;
   let projector: MessageProjector;
@@ -93,7 +93,8 @@ describe('MessageProjector holding inbound messages (PostgreSQL)', () => {
       create: jest.fn((x: Row) => ({ ...x })),
       insert: jest.fn(async (row: Row) => {
         await insertGate(row);
-        rows.push({ ...row });
+        // Stored with its key, as the table gives it one.
+        rows.push({ id: `pk-${String(row.waMessageId)}`, ...row });
         return { identifiers: [{ id: `pk-${String(row.waMessageId)}` }], generatedMaps: [] };
       }),
       update: jest.fn((where: Record<string, unknown>, patch: Row) => {
@@ -118,7 +119,7 @@ describe('MessageProjector holding inbound messages (PostgreSQL)', () => {
       emitMessageAck: jest.fn(),
       emitStatusReceived: jest.fn(),
     };
-    statusStore = { ingest: jest.fn() };
+    statusStore = { ingest: jest.fn(), removeRevoked: jest.fn().mockResolvedValue(false) };
     engines = new EngineRegistry();
     engine = { tag: 'one' } as unknown as IWhatsAppEngine;
     engines.set('s1', engine);
@@ -448,6 +449,8 @@ describe('MessageProjector holding inbound messages (PostgreSQL)', () => {
   });
 
   afterEach(() => {
+    // A change kept while a write was refused is let go with the test, not retried after it.
+    projector.forgetSession('s1');
     process.env = { ...env };
   });
 
@@ -1284,11 +1287,16 @@ describe('MessageProjector holding inbound messages (PostgreSQL)', () => {
 
     projector.handleInboundMessage('s1', engine, message('A', 'chat1'), t);
     expect(projector.inFlightInbound('s1', 'A')).toBeUndefined();
+    expect(projector.hasMessageInFlight('s1', ['chat1'])).toBe(false);
     await flush();
     expect(projector.inFlightInbound('s1', 'A')).toEqual(expect.objectContaining({ body: 'body of A' }));
+    expect(projector.hasMessageInFlight('s1', ['other', 'chat1'])).toBe(true);
+    expect(projector.hasMessageInFlight('s1', ['other'])).toBe(false);
+    expect(projector.hasMessageInFlight('s', ['chat1'])).toBe(false);
     release();
     await flush();
     expect(projector.inFlightInbound('s1', 'A')).toBeUndefined();
+    expect(projector.hasMessageInFlight('s1', ['chat1'])).toBe(false);
   });
 
   it('keeps no payload of a repeat delivery in the shared entry once that delivery committed', async () => {

@@ -54,6 +54,25 @@ describe('ContactService', () => {
     await expect(svc.getContactById('s1', 'c404')).rejects.toBeInstanceOf(NotFoundException);
   });
 
+  // whatsapp-web.js refuses an id that repeats the `.0` agent suffix, a Meta-hosted id and a bare number, which the
+  // write routes take as the account they name; a picture batch still answers under the ids it was asked about.
+  it.each([' 628111.0.0@C.US', '628111@hosted', '628111'])(
+    'reads a contact and its picture under the account %p names, as the write routes do',
+    async written => {
+      const getContactById = jest.fn().mockResolvedValue({ id: '628111@c.us' });
+      const getProfilePicture = jest.fn().mockResolvedValue('https://pps.example/a.jpg');
+      const svc = makeService({ getContactById, getProfilePicture });
+
+      await svc.getContactById('s1', written);
+      await svc.getProfilePicture('s1', written);
+      const batch = await svc.getProfilePictures('s1', [written]);
+
+      expect(getContactById).toHaveBeenCalledWith('628111@c.us');
+      expect(getProfilePicture.mock.calls).toEqual([['628111@c.us'], ['628111@c.us']]);
+      expect(batch).toEqual({ [written]: 'https://pps.example/a.jpg' });
+    },
+  );
+
   it('delegates getNumberId to the engine (canonical JID resolution)', async () => {
     const getNumberId = jest.fn().mockResolvedValue('628123@c.us');
     await expect(makeService({ getNumberId }).getNumberId('s1', '628123')).resolves.toBe('628123@c.us');
@@ -100,7 +119,7 @@ describe('ContactService', () => {
       expect(getContactLid).not.toHaveBeenCalled();
     });
 
-    it.each(['628123456789', '+62 812-7000-8896', '628123456789@c.us', '628123456789@s.whatsapp.net', 'abc'])(
+    it.each(['628123456789', '+62 812-3456-7890', '628123456789@c.us', '628123456789@s.whatsapp.net', 'abc'])(
       'hands %s to the engine, which keeps its digits',
       async typed => {
         const getContactLid = jest.fn().mockResolvedValue(null);
@@ -111,21 +130,117 @@ describe('ContactService', () => {
     );
   });
 
+  // WhatsApp answers no picture lookup for its own account: the request ran out its time and ended in a 503.
+  it.each(['0@c.us', '0@s.whatsapp.net', ' 0@c.us '])(
+    "answers no picture for WhatsApp's own account (%s) without a lookup",
+    async written => {
+      const getProfilePicture = jest.fn();
+      await expect(makeService({ getProfilePicture }).getProfilePicture('s1', written)).resolves.toBeNull();
+      expect(getProfilePicture).not.toHaveBeenCalled();
+      expect(() => makeService(undefined).getProfilePicture('s1', written)).toThrow(BadRequestException);
+    },
+  );
+
+  it("leaves WhatsApp's own account out of a batch lookup and answers the other ids", async () => {
+    const getProfilePicture = jest.fn().mockResolvedValue('https://pps/1.jpg');
+    const out = await makeService({ getProfilePicture }).getProfilePictures('s1', ['0@c.us', '628100000001@c.us']);
+    expect(out).toEqual({ '0@c.us': null, '628100000001@c.us': 'https://pps/1.jpg' });
+    expect(getProfilePicture.mock.calls).toEqual([['628100000001@c.us']]);
+  });
+
+  // An id WhatsApp Web's id rule refuses is malformed. WhatsApp left the lookup for most such ids unanswered, so the
+  // request waited out its time: 30 seconds and a 503 on Baileys, where whatsapp-web.js refused the id.
+  it.each([
+    '00@c.us',
+    '1@c.us',
+    '08123456789@c.us',
+    '08123456789',
+    '+628123456789@c.us',
+    '+62 812-3456-7890',
+    '0@lid',
+    '1234567890123456@lid',
+    '0@g.us',
+    '0@newsletter',
+    '628123456789@nowhere',
+    '0',
+    'abc',
+  ])('refuses the picture of %s, a malformed id, with 400 and without a lookup', async written => {
+    const getProfilePicture = jest.fn();
+    const lookup = makeService({ getProfilePicture }).getProfilePicture('s1', written);
+    await expect(lookup).rejects.toBeInstanceOf(BadRequestException);
+    await expect(lookup).rejects.toThrow('is not an id WhatsApp accepts');
+    expect(getProfilePicture).not.toHaveBeenCalled();
+  });
+
+  it.each(['08123456789@c.us', '08123456789', '+62 812-3456-7890'])(
+    'tells the caller of %s how a phone id is written',
+    async written => {
+      const lookup = makeService({ getProfilePicture: jest.fn() }).getProfilePicture('s1', written);
+      await expect(lookup).rejects.toThrow('the number with its country code in digits');
+    },
+  );
+
+  it.each(['0@lid', '0@g.us', '628123456789@nowhere'])(
+    'says nothing of phone ids to the caller of %s',
+    async written => {
+      const lookup = makeService({ getProfilePicture: jest.fn() }).getProfilePicture('s1', written);
+      await expect(lookup).rejects.toThrow(new BadRequestException(`${written} is not an id WhatsApp accepts`));
+    },
+  );
+
+  // The refusal must not reach an id the lookup exists to serve.
+  it.each([
+    ['628123456789', '628123456789@c.us'],
+    [' 628123456789@C.US ', '628123456789@c.us'],
+    ['628123456789@s.whatsapp.net', '628123456789@c.us'],
+    ['628123456789:5@c.us', '628123456789@c.us'],
+    ['123456789012345@lid', '123456789012345@lid'],
+    ['120363165619688042@g.us', '120363165619688042@g.us'],
+    ['628123456789-1500000000@g.us', '628123456789-1500000000@g.us'],
+    ['120363165619688042@newsletter', '120363165619688042@newsletter'],
+    ['status@broadcast', 'status@broadcast'],
+    ['13135550002@bot', '13135550002@bot'],
+    // The rule reads a host in lower case, and an id of no known kind reaches the engine as it is written.
+    ['13135550002@BOT', '13135550002@BOT'],
+  ])('still asks the engine for the picture of %s', async (written, asked) => {
+    const getProfilePicture = jest.fn().mockResolvedValue('https://pps/1.jpg');
+    await expect(makeService({ getProfilePicture }).getProfilePicture('s1', written)).resolves.toBe(
+      'https://pps/1.jpg',
+    );
+    expect(getProfilePicture.mock.calls).toEqual([[asked]]);
+  });
+
+  it('answers such an id as no picture in a batch lookup, at once, and the other ids as usual', async () => {
+    const getProfilePicture = jest.fn().mockResolvedValue('https://pps/1.jpg');
+    const others = Array.from({ length: 9 }, (_, i) => `${628100000000 + i}@c.us`);
+    const out = await makeService({ getProfilePicture }).getProfilePictures('s1', ['00@c.us', ...others]);
+    expect(out).toEqual({ '00@c.us': null, ...Object.fromEntries(others.map(id => [id, 'https://pps/1.jpg'])) });
+    expect(getProfilePicture.mock.calls).toEqual(others.map(id => [id]));
+  });
+
   it('batch-resolves profile pictures, nulling per-id failures without aborting', async () => {
     const getProfilePicture = jest
       .fn()
       .mockResolvedValueOnce('https://pps/1.jpg')
       .mockRejectedValueOnce(new Error('no picture'))
       .mockResolvedValueOnce('https://pps/3.jpg');
-    const out = await makeService({ getProfilePicture }).getProfilePictures('s1', ['a@c.us', 'b@c.us', 'c@c.us']);
-    expect(out).toEqual({ 'a@c.us': 'https://pps/1.jpg', 'b@c.us': null, 'c@c.us': 'https://pps/3.jpg' });
+    const out = await makeService({ getProfilePicture }).getProfilePictures('s1', [
+      '628100000001@c.us',
+      '628100000002@c.us',
+      '628100000003@c.us',
+    ]);
+    expect(out).toEqual({
+      '628100000001@c.us': 'https://pps/1.jpg',
+      '628100000002@c.us': null,
+      '628100000003@c.us': 'https://pps/3.jpg',
+    });
   });
 
   // Not ready is a fact about the session, not about one avatar: a 200 with every picture null would
   // be cached by the dashboard as "nobody has a picture" for the whole stale window.
   it('fails the whole batch with 409 when the engine is not ready, without starting further chunks', async () => {
     const getProfilePicture = jest.fn().mockRejectedValue(new EngineNotReadyError());
-    const ids = Array.from({ length: 12 }, (_, i) => `${i}@c.us`);
+    const ids = Array.from({ length: 12 }, (_, i) => `${628100000000 + i}@c.us`);
     const batch = makeService({ getProfilePicture }).getProfilePictures('s1', ids);
     await expect(batch).rejects.toBeInstanceOf(EngineNotReadyError);
     await expect(batch).rejects.toMatchObject({ status: 409 });
@@ -137,13 +252,16 @@ describe('ContactService', () => {
       .fn()
       .mockRejectedValueOnce(new EngineTransportError('query stalled'))
       .mockResolvedValueOnce('https://pps/2.jpg');
-    const out = await makeService({ getProfilePicture }).getProfilePictures('s1', ['a@c.us', 'b@c.us']);
-    expect(out).toEqual({ 'a@c.us': null, 'b@c.us': 'https://pps/2.jpg' });
+    const out = await makeService({ getProfilePicture }).getProfilePictures('s1', [
+      '628100000001@c.us',
+      '628100000002@c.us',
+    ]);
+    expect(out).toEqual({ '628100000001@c.us': null, '628100000002@c.us': 'https://pps/2.jpg' });
   });
 
   it('ignores ids beyond the 50-id batch cap', async () => {
     const getProfilePicture = jest.fn().mockResolvedValue(null);
-    const ids = Array.from({ length: 60 }, (_, i) => `${i}@c.us`);
+    const ids = Array.from({ length: 60 }, (_, i) => `${628100000000 + i}@c.us`);
     const out = await makeService({ getProfilePicture }).getProfilePictures('s1', ids);
     expect(Object.keys(out)).toHaveLength(50);
     expect(getProfilePicture).toHaveBeenCalledTimes(50);
@@ -159,7 +277,7 @@ describe('ContactService', () => {
       active -= 1;
       return null;
     });
-    const ids = Array.from({ length: 12 }, (_, i) => `${i}@c.us`);
+    const ids = Array.from({ length: 12 }, (_, i) => `${628100000000 + i}@c.us`);
     await makeService({ getProfilePicture }).getProfilePictures('s1', ids);
     expect(maxActive).toBeLessThanOrEqual(5);
   });
@@ -171,9 +289,12 @@ describe('ContactService', () => {
       .mockImplementationOnce(() => new Promise(() => undefined)); // never settles
     jest.useFakeTimers();
     try {
-      const out = makeService({ getProfilePicture }).getProfilePictures('s1', ['a@c.us', 'b@c.us']);
+      const out = makeService({ getProfilePicture }).getProfilePictures('s1', [
+        '628100000001@c.us',
+        '628100000002@c.us',
+      ]);
       await jest.advanceTimersByTimeAsync(8000);
-      await expect(out).resolves.toEqual({ 'a@c.us': 'https://pps/1.jpg', 'b@c.us': null });
+      await expect(out).resolves.toEqual({ '628100000001@c.us': 'https://pps/1.jpg', '628100000002@c.us': null });
     } finally {
       jest.useRealTimers();
     }
@@ -252,6 +373,8 @@ describe('ContactService', () => {
       ['blockContact (broadcast)', (svc: ContactService) => svc.blockContact('s1', '1200000000@broadcast')],
       ['blockContact (status)', (svc: ContactService) => svc.blockContact('s1', 'status@broadcast')],
       ['blockContact (free text)', (svc: ContactService) => svc.blockContact('s1', 'hello@c.us')],
+      ['blockContact (leading 0)', (svc: ContactService) => svc.blockContact('s1', '08123456789')],
+      ['unblockContact (leading 0)', (svc: ContactService) => svc.unblockContact('s1', '08123456789@c.us')],
     ])('%s refuses the id with a 400 before the engine is called', (_name, call) => {
       const blockContact = jest.fn();
       const unblockContact = jest.fn();

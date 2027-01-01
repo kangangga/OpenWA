@@ -19,10 +19,15 @@ let createCalls = 0;
 let updateCalls = 0;
 let createBody: Record<string, unknown> | undefined;
 let updateBody: Record<string, unknown> | undefined;
+// An update is not answered unless a test says how.
+const unanswered = () => new Promise<Response>(() => {});
+let answerUpdate = unanswered;
 // Test deliveries and deletes, recorded by path; each answers only once `releaseRequests` runs.
 let testCalls: string[] = [];
 let deleteCalls: string[] = [];
 let heldRequests: Promise<void> = Promise.resolve();
+// Every path the page asked for, in order.
+const requested: string[] = [];
 let releaseRequests: () => void = () => {};
 function holdRequests(): void {
   heldRequests = new Promise<void>(resolve => (releaseRequests = resolve));
@@ -36,6 +41,7 @@ function installFetchStub(): void {
   globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const path = url.replace(/^https?:\/\/[^/]+/, '');
+    requested.push(path);
     if (path === '/api/sessions') return Promise.resolve(jsonResponse(sessionList));
     if (init?.method === 'POST' && path === '/api/sessions/sess-1/webhooks') {
       // Never answers: the create stays in flight, like one held up by the gateway's URL check.
@@ -46,7 +52,7 @@ function installFetchStub(): void {
     if (init?.method === 'PUT' && path === '/api/sessions/sess-1/webhooks/w1') {
       updateCalls++;
       updateBody = JSON.parse(String(init.body));
-      return new Promise<Response>(() => {});
+      return answerUpdate();
     }
     if (init?.method === 'POST' && /^\/api\/sessions\/sess-1\/webhooks\/[^/]+\/test$/.test(path)) {
       testCalls.push(path);
@@ -101,12 +107,15 @@ afterEach(() => {
   updateCalls = 0;
   createBody = undefined;
   updateBody = undefined;
+  answerUpdate = unanswered;
   testCalls = [];
   deleteCalls = [];
   releaseRequests();
   heldRequests = Promise.resolve();
   webhookReads = 0;
+  requested.length = 0;
   window.sessionStorage.setItem('openwa_user_role', 'operator');
+  window.sessionStorage.removeItem('openwa_denied_permissions');
 });
 
 function renderWebhooks(): void {
@@ -204,7 +213,10 @@ test('the filter badge popover names enum values in words, like the filter build
   const badge = (await rtl.screen.findByText('3 filters')).closest('.filter-badge') as HTMLElement;
   rtl.fireEvent.focus(badge);
 
-  const rows = Array.from(document.querySelectorAll('.filter-popover-row')).map(r => r.textContent);
+  // Read without the marks that isolate each value's direction.
+  const rows = Array.from(document.querySelectorAll('.filter-popover-row')).map(r =>
+    r.textContent?.replace(/[\u2068\u2069]/g, ''),
+  );
   assert.deepEqual(rows, [
     // An unmapped value stays raw rather than disappearing.
     'Message type is Image, Unknown type, future-type',
@@ -353,6 +365,9 @@ for (const [url, hint] of [
   ['example.com/hook', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
   ['localhost:3000/hook', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
   ['ftp://example.com/hook', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
+  ['http://n8n_main:5678/webhook/x', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
+  ['https://hooks.example.com/a b', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
+  ['https://hooks.example.com/?x=<value>', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
   [LONG_URL, `Limited to 2048 characters (${LONG_URL.length} now).`],
 ] as const) {
   test(`Create holds a URL the gateway refuses, and says why (${url.slice(0, 24)})`, async () => {
@@ -373,13 +388,13 @@ for (const [url, hint] of [
   });
 }
 
-async function openEditModal(): Promise<HTMLButtonElement> {
+async function openEditModal(url = 'https://example.test/hook'): Promise<HTMLButtonElement> {
   webhooksStatus = 200;
   webhookList = [
     {
       id: 'w1',
       sessionId: 'sess-1',
-      url: 'https://example.test/hook',
+      url,
       events: ['message.received'],
       active: true,
       secret: 'stray-secret-from-a-payload',
@@ -391,6 +406,31 @@ async function openEditModal(): Promise<HTMLButtonElement> {
   rtl.fireEvent.click(await rtl.screen.findByTitle('Edit'));
   return rtl.screen.getByRole<HTMLButtonElement>('button', { name: 'Save Changes' });
 }
+
+const URL_HINT = 'Use a full http:// or https:// address, like https://example.com/webhook.';
+for (const url of [
+  'example.com/hook',
+  'http://n8n_main:5678/webhook/x',
+  'https://hooks.example.com/a b',
+  'https://example.test/?x=>',
+]) {
+  test(`Save holds a URL the gateway refuses (${url})`, async () => {
+    const save = await openEditModal();
+    rtl.fireEvent.change(rtl.screen.getByLabelText('URL'), { target: { value: url } });
+    assert.equal(save.disabled, true);
+    rtl.screen.getByText(URL_HINT);
+  });
+}
+
+test('a webhook URL with underscores in its path and encoded spaces is sent unchanged', async () => {
+  const url = 'https://example.test/path_name?q=some%20text&other=a_b';
+  const save = await openEditModal();
+  rtl.fireEvent.change(rtl.screen.getByLabelText('URL'), { target: { value: url } });
+  assert.equal(save.disabled, false);
+  rtl.fireEvent.click(save);
+  await rtl.waitFor(() => assert.equal(updateCalls, 1));
+  assert.equal(updateBody?.url, url);
+});
 
 test('Save stays disabled with a hint while no event is selected', async () => {
   const { screen, fireEvent } = rtl;
@@ -405,16 +445,23 @@ test('Save stays disabled with a hint while no event is selected', async () => {
   assert.equal(updateCalls, 0);
 });
 
-// A URL stored before the gateway required a scheme is sent back on every save and refused with a bare "Bad Request",
-// so the edit says what is wrong with it instead of failing each time.
-test('Save holds a stored URL the gateway now refuses, and says why', async () => {
-  const { screen, fireEvent } = rtl;
-  const save = await openEditModal();
-  fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'example.com/hook' } });
-  assert.equal(save.disabled, true, 'Save was offered for a URL the gateway refuses');
-  screen.getByText('Use a full http:// or https:// address, like https://example.com/webhook.');
-  fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://example.com/hook' } });
+// A URL stored before the gateway required a scheme is refused when it is sent back, so it is checked and sent once it is
+// changed: such a webhook can still be switched off.
+test('a webhook whose stored URL the gateway now refuses can be switched off', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  const save = await openEditModal('example.com/hook');
+  assert.equal(screen.queryAllByText(URL_HINT).length, 0);
+  // Nor is it once it is back to what is stored.
+  for (const url of ['example.com/hooks', 'example.com/hook']) {
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: url } });
+    assert.equal(save.disabled, url === 'example.com/hooks');
+  }
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Status' }));
   assert.equal(save.disabled, false);
+  fireEvent.click(save);
+  await waitFor(() => assert.equal(updateCalls, 1));
+  assert.equal(updateBody!.active, false);
+  assert.equal('url' in updateBody!, false, 'the stored URL is sent back');
 });
 
 test('Save stays disabled while the URL is empty', async () => {
@@ -571,7 +618,7 @@ test('replacing headers sends the whole map, and no rows sends an empty map', as
 });
 
 const FILTERS_HINT =
-  'Give every filter condition a value, and use at most 20 conditions, 100 values per condition and 1000 characters of text.';
+  'Give every filter condition a value, and use at most 20 conditions, 100 values per condition, 128 characters per ID and 1000 characters of text.';
 
 // FilterBuilder starts a condition as "sender is" with no contact, and the gateway refuses an empty
 // value list and more than 20 conditions. Either would come back as raw English in a toast.
@@ -613,28 +660,141 @@ async function openEdit(): Promise<HTMLButtonElement> {
   return screen.getByRole<HTMLButtonElement>('button', { name: 'Save Changes' });
 }
 
+// The filters do not have it yet, so the webhook would be saved without a number its author sees in the field.
+test('a number typed into a filter and not added keeps Create and Save disabled', async () => {
+  const { screen, fireEvent, cleanup } = rtl;
+  const number = () => screen.getByPlaceholderText<HTMLInputElement>('Number or WhatsApp ID...');
+  const type = (value: string) => fireEvent.change(number(), { target: { value } });
+  const typeOneMore = (submit: HTMLButtonElement) => {
+    assert.equal(submit.disabled, false);
+    type('15550002222');
+    assert.equal(submit.disabled, true, `${submit.textContent} leaves the number out`);
+    fireEvent.keyDown(number(), { key: 'Enter' });
+    assert.equal(submit.disabled, false);
+  };
+  const create = await openCreateModal();
+  fireEvent.click(screen.getByRole('button', { name: 'Add condition' }));
+  type('15550001111');
+  fireEvent.keyDown(number(), { key: 'Enter' });
+  typeOneMore(create);
+  // Left with text in the field, the dialog takes the count with it.
+  type('15550003333');
+  fireEvent.click(screen.getByRole('button', { name: 'Remove condition' }));
+  assert.equal(create.disabled, false);
+
+  cleanup();
+  queryClient?.clear();
+  editWebhookWith([{ field: 'sender', operator: 'is', value: ['15550001111@c.us'] }]);
+  typeOneMore(await openEdit());
+});
+
 test('more than 20 filter conditions keep Save disabled', async () => {
   const { screen, fireEvent } = rtl;
   // Stored before the limit: the builder no longer adds a 21st row, but it can still load one.
-  editWebhookWith(Array.from({ length: 21 }, () => ({ field: 'fromMe', operator: 'is', value: true })));
+  editWebhookWith(Array.from({ length: 22 }, () => ({ field: 'fromMe', operator: 'is', value: true })));
   const save = await openEdit();
-  assert.equal(save.disabled, true);
+  const removeOne = () => fireEvent.click(screen.getAllByRole('button', { name: 'Remove condition' })[0]);
+  removeOne();
+  assert.equal(save.disabled, true, '21 are left');
   screen.getByText(FILTERS_HINT);
 
-  fireEvent.click(screen.getAllByRole('button', { name: 'Remove condition' })[0]);
+  removeOne();
   assert.equal(save.disabled, false);
 });
 
 test('a condition with more than 100 values keeps Save disabled', async () => {
   const { screen, fireEvent } = rtl;
-  const values = Array.from({ length: 101 }, (_, i) => `${i}@c.us`);
+  const values = Array.from({ length: 102 }, (_, i) => `${i}@c.us`);
   editWebhookWith([{ field: 'sender', operator: 'is', value: values }]);
   const save = await openEdit();
-  assert.equal(save.disabled, true);
+  fireEvent.keyDown(screen.getByPlaceholderText('Number or WhatsApp ID...'), { key: 'Backspace' });
+  assert.equal(save.disabled, true, '101 are left');
   screen.getByText(FILTERS_HINT);
   fireEvent.click(save);
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(updateCalls, 0);
+});
+
+// The gateway stores these and takes every other change to the webhook, so filters nobody touched are not held against it.
+test('a webhook stored with filters the form would refuse can still be switched off', async () => {
+  const { screen, fireEvent, waitFor, cleanup } = rtl;
+  const many = Array.from({ length: 101 }, (_, i) => `${i}@c.us`);
+  const stored = [
+    { field: 'body', operator: 'contains', value: '' },
+    { field: 'body', operator: 'contains', value: ' ' },
+    { field: 'body', operator: 'equals', value: ' ' },
+    { field: 'sender', operator: 'is', value: many },
+  ];
+  for (const condition of stored) {
+    updateCalls = 0;
+    editWebhookWith([condition]);
+    const save = await openEdit();
+    const what = JSON.stringify(condition).slice(0, 60);
+    assert.equal(screen.queryAllByText(FILTERS_HINT).length, 0, `${what} is reported before anything changed`);
+    // A condition added and taken away again leaves them as they are stored.
+    fireEvent.click(screen.getByRole('button', { name: 'Add condition' }));
+    assert.equal(save.disabled, true);
+    fireEvent.click(screen.getAllByRole('button', { name: 'Remove condition' })[1]);
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Status' }));
+    assert.equal(save.disabled, false, `${what} holds the switch`);
+    fireEvent.click(save);
+    await waitFor(() => assert.equal(updateCalls, 1));
+    assert.equal(updateBody!.active, false);
+    assert.equal('filters' in updateBody!, false, `${what} is sent back`);
+    cleanup();
+    queryClient?.clear();
+  }
+});
+
+test('a webhook left without message events gives up its filters, touched or not', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  editWebhookWith([{ field: 'body', operator: 'contains', value: '' }]);
+  const save = await openEdit();
+  fireEvent.click(screen.getByRole('button', { name: 'session.status' }));
+  fireEvent.click(screen.getByRole('button', { name: 'message.received' }));
+  assert.equal(save.disabled, false);
+  fireEvent.click(save);
+  await waitFor(() => assert.equal(updateCalls, 1));
+  assert.deepEqual(updateBody!.events, ['session.status']);
+  assert.equal(updateBody!.filters, null);
+});
+
+// The gateway can have stored what such a save sent, and the dialog would then show something else than it holds.
+test('what a save without an answer sent is sent again once it is put back, and what was refused is not', async () => {
+  const { screen, fireEvent, waitFor, cleanup } = rtl;
+  const conditions = [{ field: 'body', operator: 'contains', value: 'order' }];
+  const answers: [string, () => Promise<Response>, boolean][] = [
+    ['no answer', () => Promise.reject(new TypeError('Failed to fetch')), true],
+    ['a gateway timeout', () => Promise.resolve(jsonResponse({}, 504)), true],
+    ['a refusal', () => Promise.resolve(jsonResponse({ message: 'refused' }, 400)), false],
+  ];
+  for (const [what, answer, again] of answers) {
+    updateCalls = 0;
+    answerUpdate = answer;
+    editWebhookWith(conditions);
+    const save = await openEdit();
+    const saveAndWait = async (calls: number) => {
+      fireEvent.click(save);
+      await waitFor(() => assert.equal(updateCalls, calls));
+      await waitFor(() => assert.equal(save.disabled, false));
+    };
+    const url = screen.getByLabelText<HTMLInputElement>('URL');
+    const stored = url.value;
+    fireEvent.change(url, { target: { value: 'https://example.test/other' } });
+    fireEvent.click(screen.getByRole('button', { name: 'session.status' }));
+    fireEvent.click(screen.getByRole('button', { name: 'message.received' }));
+    await saveAndWait(1);
+    assert.equal(updateBody!.url, 'https://example.test/other');
+    assert.equal(updateBody!.filters, null);
+
+    fireEvent.change(url, { target: { value: stored } });
+    fireEvent.click(screen.getByRole('button', { name: 'message.received' }));
+    await saveAndWait(2);
+    assert.equal(updateBody!.url, again ? stored : undefined, what);
+    assert.deepEqual(updateBody!.filters, again ? { conditions } : undefined, what);
+    cleanup();
+    queryClient?.clear();
+  }
 });
 
 test('a test in flight on one webhook is not ended by a test on another', async () => {
@@ -689,31 +849,44 @@ test('a second click on the delete confirm while the first delete is in flight s
 
 // A late success resets whichever modal is open by then, so a modal must not close and give way to
 // another while its own request is in flight.
-test('the edit modal stays open while its save is in flight', async () => {
-  const { screen, fireEvent, waitFor, within } = rtl;
+test('the edit modal stays open and hides Close while its save is in flight, and blocks same-tick double-save', async () => {
+  const { screen, fireEvent, waitFor, within, act } = rtl;
   const save = await openEditModal();
-  fireEvent.click(save);
+  act(() => {
+    fireEvent.click(save);
+    fireEvent.click(save);
+  });
   await waitFor(() => assert.equal(updateCalls, 1));
   const dialog = screen.getByRole('dialog');
   const cancel = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Cancel' });
   assert.equal(cancel.disabled, true);
+  assert.equal(within(dialog).queryByRole('button', { name: 'Close' }) === null, true);
   fireEvent.keyDown(document, { key: 'Escape' });
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Close' }));
+  fireEvent.click(cancel);
   assert.ok(screen.queryByRole('dialog'), 'the edit modal closed mid-save');
+  assert.equal(updateCalls, 1);
 });
 
-test('the create modal stays open while its create is in flight', async () => {
-  const { screen, fireEvent, waitFor, within } = rtl;
-  fireEvent.click(await openCreateModal());
+test('the create modal stays open and hides Close while its create is in flight, and blocks same-tick double-create', async () => {
+  const { screen, fireEvent, waitFor, within, act } = rtl;
+  const create = await openCreateModal();
+  act(() => {
+    fireEvent.click(create);
+    fireEvent.click(create);
+  });
   await waitFor(() => assert.equal(createCalls, 1));
   const dialog = screen.getByRole('dialog');
-  assert.equal(within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Cancel' }).disabled, true);
+  const cancel = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Cancel' });
+  assert.equal(cancel.disabled, true);
+  assert.equal(within(dialog).queryByRole('button', { name: 'Close' }) === null, true);
   fireEvent.keyDown(document, { key: 'Escape' });
+  fireEvent.click(cancel);
   assert.ok(screen.queryByRole('dialog'), 'the create modal closed mid-create');
+  assert.equal(createCalls, 1);
 });
 
-test('the delete confirmation stays open while its delete is in flight', async () => {
-  const { screen, fireEvent, waitFor, within } = rtl;
+test('the delete confirmation stays open and hides Close while its delete is in flight, and blocks same-tick double-delete', async () => {
+  const { screen, fireEvent, waitFor, within, act } = rtl;
   webhooksStatus = 200;
   webhookList = [{ id: 'w1', sessionId: 'sess-1', url: 'https://example.test/hook', events: [], active: true }];
   window.sessionStorage.setItem('openwa_user_role', 'operator');
@@ -721,11 +894,68 @@ test('the delete confirmation stays open while its delete is in flight', async (
   renderWebhooks();
   fireEvent.click(await screen.findByTitle('Delete'));
   const dialog = screen.getByRole('dialog');
-  fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+  const confirm = within(dialog).getByRole('button', { name: 'Delete' });
+  act(() => {
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+  });
   await waitFor(() => assert.equal(deleteCalls.length, 1));
-  assert.equal(within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Cancel' }).disabled, true);
+  const cancel = within(dialog).getByRole<HTMLButtonElement>('button', { name: 'Cancel' });
+  assert.equal(cancel.disabled, true);
+  assert.equal(within(dialog).queryByRole('button', { name: 'Close' }) === null, true);
   fireEvent.keyDown(document, { key: 'Escape' });
+  fireEvent.click(cancel);
   assert.ok(screen.queryByRole('dialog'), 'the delete confirmation closed mid-delete');
+  assert.equal(deleteCalls.length, 1);
   releaseRequests();
   await screen.findByText('Webhook deleted successfully');
+});
+
+const ONE_WEBHOOK = {
+  id: 'w1',
+  sessionId: 'sess-1',
+  url: 'https://example.test/hook',
+  events: ['message.received'],
+  active: true,
+};
+
+test('a key blocked from sessions:read is not sent the session list, nor offered a webhook it cannot address', async () => {
+  const { screen } = rtl;
+  webhooksStatus = 200;
+  webhookList = [ONE_WEBHOOK];
+  // The same key blocking nothing reads the sessions its Add webhook form picks from.
+  renderWebhooks();
+  await screen.findByText(ONE_WEBHOOK.url);
+  assert.ok(requested.includes('/api/sessions'), 'the session list was not requested');
+  assert.ok(screen.getByRole('button', { name: 'Add Webhook' }));
+  rtl.cleanup();
+  requested.length = 0;
+
+  window.sessionStorage.setItem('openwa_denied_permissions', JSON.stringify(['sessions:read']));
+  renderWebhooks();
+  // The session read starts in the same commit as the webhook list's, which the card has waited for.
+  await screen.findByText(ONE_WEBHOOK.url);
+  assert.ok(!requested.includes('/api/sessions'), 'the session list was requested');
+  // A webhook is created under a session picked from that list.
+  assert.equal(screen.queryByRole('button', { name: 'Add Webhook' }) === null, true, 'Add Webhook was offered');
+});
+
+test('a key blocked from chats:read is not sent the chats behind the filter suggestions', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  webhooksStatus = 200;
+  webhookList = [ONE_WEBHOOK];
+  const chatReads = () => requested.filter(path => path.startsWith('/api/sessions/sess-1/chats'));
+  // The same key blocking nothing reads them when the edit form opens.
+  renderWebhooks();
+  fireEvent.click(await screen.findByTitle('Edit'));
+  await waitFor(() => assert.ok(chatReads().length > 0, "the session's chats were not requested"));
+  rtl.cleanup();
+  requested.length = 0;
+
+  window.sessionStorage.setItem('openwa_denied_permissions', JSON.stringify(['chats:read']));
+  renderWebhooks();
+  fireEvent.click(await screen.findByTitle('Edit'));
+  // The suggestions are read in the commit that opens the form.
+  await screen.findByRole('button', { name: 'Save Changes' });
+  assert.deepEqual(chatReads(), []);
 });

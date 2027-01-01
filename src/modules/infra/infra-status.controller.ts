@@ -14,7 +14,8 @@ import { producerReady } from '../queue/redis-connection';
 import { ConfigService } from '@nestjs/config';
 import { DataSource } from 'typeorm';
 import { InjectDataSource } from '@nestjs/typeorm';
-import { Public, RequireRole, RequireUnscopedKey } from '../auth/decorators/auth.decorators';
+import { Capability, Public, RequireRole, RequireUnscopedKey } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { EngineFactory } from '../../engine/engine.factory';
 import { getEffectiveWebVersionInfo, resolveCurrentWebVersion } from '../../engine/wa-web-version';
@@ -22,10 +23,13 @@ import { DockerService, namesBundledContainer } from '../docker';
 import { CacheService } from '../../common/cache/cache.service';
 import { StorageService } from '../../common/storage/storage.service';
 import { createLogger } from '../../common/services/logger.service';
+import { selectOne } from '../../common/utils/shared-connection';
+import { resolvePositiveIntEnv } from '../../common/utils/env-int';
 import { readGeneratedEnv } from './generated-env';
 import { effectiveBuiltInFlag } from './saved-builtin-mode';
 import { isEnvPinned } from '../../config/env-precedence';
 import { DEFAULT_PUPPETEER_ARGS } from '../../config/configuration';
+import { databaseSize, type DatabaseSize } from './database-space.service';
 import { checkForUpdate, type UpdateCheck } from './update-check';
 
 interface InfraStatus {
@@ -34,7 +38,13 @@ interface InfraStatus {
   // saved flag, the environment's first, when Docker is unavailable. (#488)
   // `running` is whether a bundled container OpenWA created is up, whether or not the service uses it; false for
   // one Docker Compose created, and absent when Docker is unavailable, since nothing can be seen or stopped then.
-  database: { connected: boolean; type: string; host: string; builtIn: boolean; running?: boolean };
+  database: {
+    connected: boolean;
+    type: string;
+    host: string;
+    builtIn: boolean;
+    running?: boolean;
+  } & Partial<DatabaseSize>;
   redis: { enabled: boolean; connected: boolean; host: string; port: number; builtIn: boolean; running?: boolean };
   queue: {
     enabled: boolean;
@@ -139,26 +149,40 @@ export class InfraStatusController {
    * Active DB liveness probe: run `SELECT 1`, not just read `DataSource.isInitialized`. A backend
    * (notably Postgres) that dies AFTER init keeps `isInitialized` true until an explicit `.destroy()`,
    * so the old check reported the tile green while the DB was actually down. Bounded by a short
-   * timeout; any error or timeout resolves to `false`. Mirrors `/health/ready`'s authoritative probe.
+   * timeout; any error or timeout resolves to `false`. Mirrors `/health/ready`'s authoritative probe,
+   * down to going past a SQLite restore's hold, which would otherwise read as a dead database.
    */
   private async probeDbConnected(ds: DataSource): Promise<boolean> {
     if (!ds.isInitialized) return false;
-    let timer: NodeJS.Timeout | undefined;
     try {
-      await Promise.race([
-        ds.query('SELECT 1'),
-        new Promise((_resolve, reject) => {
-          timer = setTimeout(() => reject(new Error('db probe timeout')), InfraStatusController.DB_PROBE_TIMEOUT_MS);
-        }),
-      ]);
+      await this.withinProbeTimeout(selectOne(ds));
       return true;
     } catch {
       return false;
+    }
+  }
+
+  /** The size of the data database, or nothing: a figure that cannot be read must not fail the status read. */
+  private async dataDatabaseSize(): Promise<DatabaseSize | undefined> {
+    if (!this.dataDataSource.isInitialized) return undefined;
+    return this.withinProbeTimeout(databaseSize(this.dataDataSource)).catch(() => undefined);
+  }
+
+  private async withinProbeTimeout<T>(read: Promise<T>): Promise<T> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        read,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('db probe timeout')), InfraStatusController.DB_PROBE_TIMEOUT_MS);
+        }),
+      ]);
     } finally {
       if (timer) clearTimeout(timer);
     }
   }
 
+  @Capability(ApiKeyCapability.INFRA_READ)
   @Get('status')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'Get infrastructure status' })
@@ -166,16 +190,23 @@ export class InfraStatusController {
   async getStatus(): Promise<InfraStatus> {
     // Active DB liveness probe (SELECT 1) on both connections in parallel — not just isInitialized,
     // which stays true after a Postgres backend dies until an explicit .destroy() (see probeDbConnected).
-    const [mainDbConnected, dataDbConnected] = await Promise.all([
+    const [mainDbConnected, dataDbConnected, dataDbSize] = await Promise.all([
       this.probeDbConnected(this.mainDataSource),
       this.probeDbConnected(this.dataDataSource),
+      this.dataDatabaseSize(),
     ]);
     const dbConnected = mainDbConnected && dataDbConnected;
     const dbType = this.configService.get<string>('dataDatabase.type', 'sqlite');
     const dbHost = this.configService.get<string>('dataDatabase.host', 'localhost');
+    const mainDbType = this.configService.get<string>('database.type', 'sqlite');
+    const mainDbHost = this.configService.get<string>('database.host', 'localhost');
 
-    const redisHost = process.env.REDIS_HOST || this.configService.get<string>('redis.host', 'localhost');
-    const redisPort = parseInt(process.env.REDIS_PORT || '', 10) || this.configService.get<number>('redis.port', 6379);
+    const redisHost = process.env.REDIS_HOST?.trim() || this.configService.get<string>('redis.host', 'localhost');
+    const redisPort = resolvePositiveIntEnv(
+      process.env.REDIS_PORT,
+      this.configService.get<number>('redis.port', 6379),
+      65535,
+    );
     const redisEnabled = process.env.REDIS_ENABLED === 'true';
     const queueEnabled = this.configService.get<boolean>('queue.enabled', false);
 
@@ -191,8 +222,8 @@ export class InfraStatusController {
     const storageBucket = this.configService.get<string>('storage.s3.bucket');
 
     const engineType = this.configService.get<string>('engine.type', 'whatsapp-web.js');
-    // whatsapp-web.js only: surface the actual WhatsApp Web build (not the library version) so the
-    // dashboard shows which build is running. Trigger the auto-resolve so the panel is populated even
+    // whatsapp-web.js only: surface the WhatsApp Web build the gateway resolves for sessions to pin (not the
+    // library version, and not what a page runs). Trigger the auto-resolve so the panel is populated even
     // before a session starts; the result is cached, so this is a one-time fetch. (#488)
     let webVersion: string | null | undefined;
     let webVersionSource: 'pinned' | 'auto' | 'native' | undefined;
@@ -228,8 +259,11 @@ export class InfraStatusController {
       ? await this.dockerService.getRunningBuiltinServices()
       : null;
     const savedBuiltin = this.readSavedBuiltinFlags();
+    const dataTargetsBundledDb =
+      namesBundledContainer('postgres', dbHost) && !(dbType !== 'postgres' && mainDbType === 'postgres');
+    const mainTargetsBundledDb = mainDbType === 'postgres' && namesBundledContainer('postgres', mainDbHost);
     const dbBuiltIn =
-      (running ? !!running.database : savedBuiltin.database) && namesBundledContainer('postgres', dbHost);
+      (running ? !!running.database : savedBuiltin.database) && (dataTargetsBundledDb || mainTargetsBundledDb);
     const redisBuiltIn = (running ? !!running.cache : savedBuiltin.cache) && namesBundledContainer('redis', redisHost);
     const storageBuiltIn =
       (running ? !!running.storage : savedBuiltin.storage) && namesBundledContainer('minio', s3Endpoint);
@@ -260,6 +294,7 @@ export class InfraStatusController {
         host: dbHost,
         builtIn: dbBuiltIn,
         ...(running ? { running: running.database === 'openwa' && savedBuiltin.database } : {}),
+        ...dataDbSize,
       },
       redis: {
         enabled: redisEnabled,
@@ -311,6 +346,7 @@ export class InfraStatusController {
     }
   }
 
+  @Capability(ApiKeyCapability.INFRA_READ)
   @Get('engines')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'Get available WhatsApp engines' })
@@ -319,6 +355,7 @@ export class InfraStatusController {
     return this.engineFactory.getAvailableEngines();
   }
 
+  @Capability(ApiKeyCapability.INFRA_READ)
   @Get('engines/current')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'Get current active engine' })
@@ -327,6 +364,7 @@ export class InfraStatusController {
     return { engineType: this.engineFactory.getCurrentEngine() };
   }
 
+  @Capability(ApiKeyCapability.INFRA_READ)
   @Get('update-check')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({

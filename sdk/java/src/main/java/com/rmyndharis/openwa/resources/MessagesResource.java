@@ -5,6 +5,7 @@ import static com.rmyndharis.openwa.http.Http.encodeSegment;
 import com.rmyndharis.openwa.OpenWAClient;
 import com.rmyndharis.openwa.http.BinaryResponse;
 import com.rmyndharis.openwa.http.HttpMethod;
+import com.rmyndharis.openwa.model.AlbumResponse;
 import com.rmyndharis.openwa.model.BatchCancelResponse;
 import com.rmyndharis.openwa.model.BatchStatusResponse;
 import com.rmyndharis.openwa.model.BulkMessageResponse;
@@ -22,6 +23,7 @@ import com.rmyndharis.openwa.model.ReactMessageRequest;
 import com.rmyndharis.openwa.model.ReactionRecord;
 import com.rmyndharis.openwa.model.ReplyMessageRequest;
 import com.rmyndharis.openwa.model.ClickButtonRequest;
+import com.rmyndharis.openwa.model.SendAlbumRequest;
 import com.rmyndharis.openwa.model.SendBulkRequest;
 import com.rmyndharis.openwa.model.SendContactRequest;
 import com.rmyndharis.openwa.model.SendLocationRequest;
@@ -31,6 +33,7 @@ import com.rmyndharis.openwa.model.SendPollRequest;
 import com.rmyndharis.openwa.model.SendTemplateRequest;
 import com.rmyndharis.openwa.model.SendTextRequest;
 import com.rmyndharis.openwa.model.StarMessageRequest;
+import com.rmyndharis.openwa.model.StoreMessageMediaResponse;
 import com.rmyndharis.openwa.model.VotePollRequest;
 import com.rmyndharis.openwa.model.SuccessResult;
 import com.rmyndharis.openwa.model.UnpinMessageRequest;
@@ -82,6 +85,26 @@ public final class MessagesResource {
         return sendMedia(sessionId, "send-image", body, idempotencyKey);
     }
 
+    /**
+     * Send 2 to 30 photos as one album. Baileys only (whatsapp-web.js answers 501). On a 409 with code
+     * {@code ALBUM_PARTIALLY_SENT} the error's body lists the photos that went out: check the chat rather than
+     * sending the whole album again. An album takes as long as all its uploads, which can pass the default 30 s
+     * timeout: raise it for a long album, and pass an idempotency key so a retry cannot send it twice.
+     */
+    public AlbumResponse sendAlbum(String sessionId, SendAlbumRequest body) {
+        return sendAlbum(sessionId, body, null);
+    }
+
+    public AlbumResponse sendAlbum(String sessionId, SendAlbumRequest body, String idempotencyKey) {
+        return client.request(
+            HttpMethod.POST,
+            "/api/sessions/" + encodeSegment(sessionId) + "/messages/send-album",
+            null,
+            body,
+            AlbumResponse.class,
+            idempotencyKey);
+    }
+
     /** Send a video (url or base64). */
     public MessageResponse sendVideo(String sessionId, SendMediaRequest body) {
         return sendVideo(sessionId, body, null);
@@ -102,8 +125,8 @@ public final class MessagesResource {
 
     /**
      * Send a document (url or base64). {@code filename} is optional and is the name the recipient
-     * sees; without it the gateway uses {@code "file"}, or the URL basename for a URL send on
-     * whatsapp-web.js.
+     * sees; without it the gateway uses the last part of the URL path, or {@code "file"} for a
+     * base64 send.
      */
     public MessageResponse sendDocument(String sessionId, SendMediaRequest body) {
         return sendDocument(sessionId, body, null);
@@ -202,12 +225,17 @@ public final class MessagesResource {
      * Sends a structured reply proto quoted to the prompt, not a native UI tap.
      */
     public MessageResponse clickButton(String sessionId, ClickButtonRequest body) {
+        return clickButton(sessionId, body, null);
+    }
+
+    public MessageResponse clickButton(String sessionId, ClickButtonRequest body, String idempotencyKey) {
         return client.request(
             HttpMethod.POST,
             "/api/sessions/" + encodeSegment(sessionId) + "/messages/click-button",
             null,
             body,
-            MessageResponse.class);
+            MessageResponse.class,
+            idempotencyKey);
     }
 
     /** Forward a message to another chat. */
@@ -237,7 +265,7 @@ public final class MessagesResource {
 
     /**
      * Pin a message in its chat. durationSeconds must be 86400 (24h), 604800 (7d) or 2592000 (30d);
-     * omit it for the server default of 24h. In a group only admins may pin.
+     * omit it for the server default of 24h. A group may let only its admins pin.
      */
     public SuccessResult pin(String sessionId, PinMessageRequest body) {
         return client.request(
@@ -248,7 +276,7 @@ public final class MessagesResource {
             SuccessResult.class);
     }
 
-    /** Cast a vote on a poll. Not supported on the Baileys engine (501). */
+    /** Cast a vote on a poll. On Baileys, 501 for a poll in a channel, and up to OpenWA 0.42.1 for every poll. */
     public SuccessResult votePoll(String sessionId, VotePollRequest body) {
         return client.request(
             HttpMethod.POST,
@@ -259,8 +287,8 @@ public final class MessagesResource {
     }
 
     /**
-     * Star or unstar a message. Best-effort on whatsapp-web.js, which silently ignores a message it
-     * will not star.
+     * Star or unstar a message. whatsapp-web.js answers 403 for a message it will not star (older
+     * gateways ignored it silently).
      */
     public SuccessResult star(String sessionId, StarMessageRequest body) {
         return client.request(
@@ -330,6 +358,27 @@ public final class MessagesResource {
                 + encodeSegment(messageId)
                 + "/media",
             null);
+    }
+
+    /**
+     * Fetch the file of an older message from WhatsApp and store it, after which {@link #media} serves its bytes.
+     * A file stored already is answered without asking WhatsApp. A download can pass the client's default 30 s
+     * timeout: raise it, or call again, which joins a download still running or finds the file stored. Requires an
+     * OPERATOR-level key.
+     */
+    public StoreMessageMediaResponse storeMedia(String sessionId, String chatId, String messageId) {
+        return client.request(
+            HttpMethod.POST,
+            "/api/sessions/"
+                + encodeSegment(sessionId)
+                + "/messages/"
+                + encodeSegment(chatId)
+                + "/"
+                + encodeSegment(messageId)
+                + "/media",
+            null,
+            null,
+            StoreMessageMediaResponse.class);
     }
 
     /** Get reactions for a specific message. whatsapp-web.js only; Baileys answers {@code 501}. */

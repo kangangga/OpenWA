@@ -4,9 +4,111 @@ import type {
   WebhookRow,
   MessageRow,
   MessageBatchRow,
+  PluginInstanceRow,
   WebhookDeliveryFailureRow,
 } from './migration-tables.types';
+import type { PluginConfigField, PluginConfigSchema } from '../../core/plugins/plugin.interfaces';
 import { renderTemplate, templateVariableNames } from '../../common/utils/template-render';
+
+export interface ExportReadContext {
+  includePluginSecrets: boolean;
+  resolvePluginConfigSchema: (pluginId: string) => PluginConfigSchema | undefined;
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+const NAIVE_UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+/**
+ * Parses a raw `created_at` column value to epoch ms in UTC across both dialects:
+ * PostgreSQL returns a `Date` (whose millisecond precision `Date.parse(String(d))` would truncate),
+ * while SQLite stores naive UTC strings `'YYYY-MM-DD HH:MM:SS(.SSS)'` without a zone suffix.
+ */
+export function parseUtcTimestampMs(value: unknown): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'number') return value;
+  if (typeof value !== 'string') return Number.NaN;
+  const trimmed = value.trim();
+  if (!trimmed) return Number.NaN;
+  if (NAIVE_UTC_TIMESTAMP.test(trimmed)) {
+    return Date.parse(`${trimmed.replace(' ', 'T')}Z`);
+  }
+  return Date.parse(trimmed);
+}
+
+function stripSecretConfigValue(value: unknown, field: PluginConfigField): unknown {
+  if (field.type === 'object' && field.properties && isPlainObject(value)) {
+    return stripSecretConfigObject(value, field.properties);
+  }
+  if (field.type === 'array' && field.items && Array.isArray(value)) {
+    const itemField = field.items;
+    if (itemField.secret) return [];
+    return value.map(item => stripSecretConfigValue(item, itemField));
+  }
+  return value;
+}
+
+function stripSecretConfigObject(
+  config: Record<string, unknown>,
+  properties: Record<string, PluginConfigField>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...config };
+  for (const [key, field] of Object.entries(properties)) {
+    if (!(key in out) || !field) continue;
+    if (field.secret) {
+      delete out[key];
+      continue;
+    }
+    if (field.type === 'array' && field.items?.secret) {
+      delete out[key];
+      continue;
+    }
+    out[key] = stripSecretConfigValue(out[key], field);
+  }
+  return out;
+}
+
+/**
+ * Redact plugin instance secrets unless explicitly opted in. Deletes `secret` and `verifyToken`,
+ * and strips `secret: true` fields from `config` using the plugin's manifest `configSchema`.
+ * When the plugin is unloaded or has no `configSchema.properties`, fails closed by deleting
+ * `config` instead of emitting mask sentinels.
+ */
+function redactPluginInstanceSecrets(rows: PluginInstanceRow[], context?: ExportReadContext): void {
+  if (context?.includePluginSecrets) return;
+  for (const row of rows) {
+    const mutable = row as Partial<PluginInstanceRow>;
+    delete mutable.secret;
+    delete mutable.verifyToken;
+    if (row.config == null) continue;
+    const schema = context?.resolvePluginConfigSchema(row.pluginId);
+    if (!schema || !isPlainObject(schema.properties) || Object.keys(schema.properties).length === 0) {
+      delete mutable.config;
+      continue;
+    }
+    const wasString = typeof row.config === 'string';
+    let parsed: unknown = row.config;
+    if (wasString) {
+      try {
+        parsed = JSON.parse(row.config as string);
+      } catch {
+        delete mutable.config;
+        continue;
+      }
+    }
+    if (parsed === null) {
+      row.config = null;
+      continue;
+    }
+    if (!isPlainObject(parsed)) {
+      delete mutable.config;
+      continue;
+    }
+    const stripped = stripSecretConfigObject(parsed, schema.properties);
+    row.config = wasString ? JSON.stringify(stripped) : stripped;
+  }
+}
 
 /**
  * A `data` value that is a POINTER rather than bytes. `metadata.media.data` holds `base64 || dto.url!`
@@ -73,6 +175,31 @@ function redactSessionProxyCredentials(rows: SessionRow[]): void {
       row.proxyUrl = null;
     }
   }
+}
+
+/**
+ * Strip cluster runtime ownership (`nodeId`, `claimedAt`, `leaseExpiresAt`, `nodeUrl`) and
+ * per-node credential affinity (`pairedNodeId`, `pairedNodeUrl`, `pairedCredential`,
+ * `pairedCredentialAt`) from exported session rows so backups never leak internal pod URLs or
+ * carry stale node/credential affinity to another cluster.
+ */
+function stripSessionClusterState(rows: SessionRow[]): void {
+  for (const row of rows) {
+    const mutable = row as unknown as Record<string, unknown>;
+    delete mutable.nodeId;
+    delete mutable.claimedAt;
+    delete mutable.leaseExpiresAt;
+    delete mutable.nodeUrl;
+    delete mutable.pairedNodeId;
+    delete mutable.pairedNodeUrl;
+    delete mutable.pairedCredential;
+    delete mutable.pairedCredentialAt;
+  }
+}
+
+function sanitizeExportedSessions(rows: SessionRow[]): void {
+  redactSessionProxyCredentials(rows);
+  stripSessionClusterState(rows);
 }
 
 /**
@@ -210,18 +337,30 @@ export interface ExportTable<K extends keyof MigrationTables = keyof MigrationTa
   optional?: boolean;
   /** Columns read from SQL, excluding transient payloads before they can be materialized. */
   columns?: readonly string[];
+  /** Optional explicit ORDER BY columns for deterministic export ordering. */
+  orderBy?: readonly string[];
   /**
-   * Rows carry an FK `sessionId` to sessions. The reads share no snapshot, so a session created after
-   * `sessions` was read can leave child rows here that would fail the restore's FK check and roll the
-   * whole import back; the export drops rows whose session is not in the archive.
+   * Column carrying potentially large inline payloads whose stored byte size bounds each full-row
+   * read chunk (key scan + `WHERE id IN (...)`) without omitting payloads.
+   */
+  chunkByPayloadColumn?: keyof MigrationTables[K][number] & string;
+  /**
+   * Rows carry an FK `sessionId` to sessions. A row whose session the archive does not hold would fail
+   * the restore's FK check and roll the whole import back, so the export drops it. Every read comes
+   * from one snapshot, which leaves this to a database whose rows predate the constraint.
    */
   sessionFk?: boolean;
-  /** In-place row mutation applied right after the read (redaction, artifact stripping). */
-  afterRead?: (rows: MigrationTables[K]) => void;
   /**
-   * Spends the export's shared inline-media budget on this table's payloads. Such a table is never
-   * read whole: the export reads `id`, `recencyColumn` and the stored size of `payloadColumn` for
-   * every row, then the full rows in chunks, newest-first, stripping each chunk before reading the next.
+   * In-place row mutation applied right after the read (redaction, artifact stripping). An
+   * inline-media table hands its rows over a chunk at a time, so this must treat each row on its own.
+   */
+  afterRead?: (rows: MigrationTables[K], context?: ExportReadContext) => void;
+  /**
+   * Spends the export's shared inline-media budget on this table's payloads. No read of such a table
+   * returns more payload than a chunk may hold: the export reads `id`, `recencyColumn` and the stored
+   * size of `payloadColumn` first, then the full rows in chunks, stripping each chunk before reading
+   * the next. Rows with a payload are read newest-first to spend the budget; the table is then
+   * written in table order.
    */
   inlineMedia?: {
     /** Which arm of `omittedInlineMedia` reports this table's dropped payloads. */
@@ -236,7 +375,11 @@ export interface ExportTable<K extends keyof MigrationTables = keyof MigrationTa
      * nothing but `recencyColumn`.
      */
     newestFirst: (row: MigrationTables[K][number]) => number;
-    /** Drops the row's inline payload in place when it does not fit the budget. */
+    /**
+     * Drops the row's inline payload in place when it does not fit the budget. A row that kept no
+     * payload is read and stripped a second time when it is written, so for the same row this must
+     * make the same calls with the same sizes.
+     */
     strip: (row: MigrationTables[K][number], exceedsBudget: (encodedBytes: number) => boolean) => void;
   };
 }
@@ -247,8 +390,9 @@ export interface ExportTable<K extends keyof MigrationTables = keyof MigrationTa
  * ExportTable<K> can be assigned to, and soundness comes from the export loop only ever handing an
  * entry rows it read for that entry's own table).
  */
-export type AnyExportTable = Omit<ExportTable, 'afterRead' | 'inlineMedia'> & {
-  afterRead?: (rows: never[]) => void;
+export type AnyExportTable = Omit<ExportTable, 'afterRead' | 'inlineMedia' | 'chunkByPayloadColumn'> & {
+  chunkByPayloadColumn?: string;
+  afterRead?: (rows: never[], context?: ExportReadContext) => void;
   inlineMedia?: {
     bucket: 'messages' | 'messageBatches';
     recencyColumn: string;
@@ -273,7 +417,7 @@ function defineExportTable<K extends keyof MigrationTables>(table: ExportTable<K
  */
 export const EXPORT_TABLES: AnyExportTable[] = [
   // sessions first: webhooks/messages/templates/etc. all reference it (some via FK, all by sessionId).
-  defineExportTable({ key: 'sessions', table: 'sessions', afterRead: redactSessionProxyCredentials }),
+  defineExportTable({ key: 'sessions', table: 'sessions', afterRead: sanitizeExportedSessions }),
   defineExportTable({ key: 'webhooks', table: 'webhooks', sessionFk: true, afterRead: redactWebhookCredentials }),
 
   // Both carry a full inline base64 payload, so they share ONE budget: messages are served first
@@ -299,9 +443,16 @@ export const EXPORT_TABLES: AnyExportTable[] = [
       bucket: 'messageBatches',
       recencyColumn: 'created_at',
       payloadColumn: 'messages',
-      newestFirst: (row: MessageBatchRow) => Date.parse(row.created_at),
+      newestFirst: (row: MessageBatchRow) => parseUtcTimestampMs(row.created_at),
       strip: stripBatchInlineMedia,
     },
+  }),
+  // Normalized per-item outcomes for message_batches (FK batchDbId -> message_batches.id ON DELETE CASCADE).
+  defineExportTable({
+    key: 'messageBatchResults',
+    table: 'message_batch_results',
+    optional: true,
+    orderBy: ['batchDbId', 'itemIndex'],
   }),
 
   // templates + baileys_stored_messages both FK sessions ON DELETE CASCADE, so the import's
@@ -321,7 +472,7 @@ export const EXPORT_TABLES: AnyExportTable[] = [
   // or a backup→restore into a fresh DB loses the whole cache (it self-heals, but lossily).
   defineExportTable({ key: 'lidMappings', table: 'lid_mappings', optional: true }),
 
-  // Persisted per-session mute/archive/pin. Like lid_mappings it is not a FK to sessions, so the
+  // Persisted per-session mute/archive/pin and unread count. Like lid_mappings it is not a FK to sessions, so the
   // import's `DELETE FROM sessions` never clears it; WhatsApp does not re-deliver it on reconnect,
   // so a backup that omits it would show a muted chat as unmuted after a restore.
   defineExportTable({ key: 'chatStates', table: 'chat_states', optional: true }),
@@ -329,9 +480,19 @@ export const EXPORT_TABLES: AnyExportTable[] = [
   // Integration Fabric + both DLQs: none carry an FK constraint to sessions (sessionId is
   // provenance), so the import clears them explicitly before the sessions DELETE to keep the
   // replace-semantics complete.
-  defineExportTable({ key: 'pluginInstances', table: 'plugin_instances', optional: true }),
+  defineExportTable({
+    key: 'pluginInstances',
+    table: 'plugin_instances',
+    optional: true,
+    afterRead: redactPluginInstanceSecrets,
+  }),
   defineExportTable({ key: 'conversationMappings', table: 'conversation_mappings', optional: true }),
-  defineExportTable({ key: 'ingressEvents', table: 'ingress_events', optional: true }),
+  defineExportTable({
+    key: 'ingressEvents',
+    table: 'ingress_events',
+    optional: true,
+    chunkByPayloadColumn: 'payload',
+  }),
   defineExportTable({
     key: 'webhookDeliveryFailures',
     table: 'webhook_delivery_failures',
@@ -351,11 +512,17 @@ export const EXPORT_TABLES: AnyExportTable[] = [
     ],
     afterRead: stripWebhookFailurePayload,
   }),
-  defineExportTable({ key: 'webhookOutboxEvents', table: 'webhook_outbox_events', optional: true }),
+  defineExportTable({
+    key: 'webhookOutboxEvents',
+    table: 'webhook_outbox_events',
+    optional: true,
+    chunkByPayloadColumn: 'payload',
+  }),
   defineExportTable({
     key: 'integrationDeliveryFailures',
     table: 'integration_delivery_failures',
     optional: true,
+    chunkByPayloadColumn: 'payload',
   }),
 
   // status_updates has no FK to sessions (plain columns), so the sessions DELETE never clears it —
@@ -366,6 +533,10 @@ export const EXPORT_TABLES: AnyExportTable[] = [
   // rule with it — exporting and re-inserting it is not optional, or a restore silently destroys
   // every autoreply rule.
   defineExportTable({ key: 'automationRules', table: 'automation_rules', optional: true, sessionFk: true }),
+
+  // pacing_chat_spellings FKs sessions ON DELETE CASCADE the same way; without it a restore would judge contacts known
+  // under another spelling as new again.
+  defineExportTable({ key: 'pacingChatSpellings', table: 'pacing_chat_spellings', optional: true, sessionFk: true }),
 ];
 
 /**

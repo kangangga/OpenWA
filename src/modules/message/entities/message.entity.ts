@@ -1,4 +1,4 @@
-import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, Index, ValueTransformer } from 'typeorm';
+import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, Index, Raw, ValueTransformer } from 'typeorm';
 import { jsonColumnType } from '../../../common/utils/column-types';
 import { NulFreeTransformer } from '../../../common/transformers/nul-free.transformer';
 
@@ -24,6 +24,30 @@ export enum MessageDirection {
   OUTGOING = 'outgoing',
 }
 
+/** Where the engine reported a message and who it said wrote it (see {@link Message.engineRef}). */
+export interface MessageEngineRef {
+  chatId: string;
+  direction: MessageDirection;
+  author?: string | null;
+  /**
+   * Set on the row of an API send the engine delivered to another chat than the one it is filed under (the contact's
+   * LID, for a send addressed by phone number): the row's own chat is the one the caller addressed, so a change is
+   * judged by both. Never set where a hook chose the row's columns.
+   */
+  addressed?: true;
+}
+
+/**
+ * The note on a row that a request for the file of its message wrote: nothing was announced for it, and the message's
+ * own delivery is still written onto it (see MessagePersistOutbox.takeOverRequestedRow), which takes the note away. It
+ * is the JSON null in {@link Message.engineRef}, which reads as null like the NULL of any other row: only SQL tells
+ * them apart.
+ */
+export const REQUESTED_ROW = "'null'";
+
+/** The condition on `engineRef` that a row carries the note {@link REQUESTED_ROW}. */
+export const isRequestedRow = () => Raw(column => `${column} = ${REQUESTED_ROW}`);
+
 export enum MessageStatus {
   PENDING = 'pending',
   SENT = 'sent',
@@ -44,6 +68,12 @@ export enum MessageStatus {
 @Index('IDX_messages_session_timestamp_id', ['sessionId', 'timestamp', 'id'])
 @Index('IDX_messages_session_chat_timestamp_id', ['sessionId', 'chatId', 'timestamp', 'id'])
 @Index('IDX_messages_session_direction_timestamp_id', ['sessionId', 'direction', 'timestamp', 'id'])
+@Index('IDX_messages_sessionId_status', ['sessionId', 'status'])
+@Index('IDX_messages_sessionId_direction_createdAt', ['sessionId', 'direction', 'createdAt'])
+@Index('IDX_messages_status_createdAt', ['status', 'createdAt'])
+@Index('IDX_messages_createdAt_direction_sessionId', ['createdAt', 'direction', 'sessionId'])
+@Index('IDX_messages_sessionId_chatId_direction_createdAt', ['sessionId', 'chatId', 'direction', 'createdAt'])
+@Index('IDX_messages_mediaPath_createdAt_id', ['createdAt', 'id'], { where: '"mediaPath" IS NOT NULL' })
 // Composite index for the ack-driven status UPDATE (scoped by sessionId + waMessageId).
 // Without it every ack does a full table scan of a hot table.
 @Index('UQ_messages_sessionId_waMessageId', ['sessionId', 'waMessageId'], { unique: true })
@@ -76,6 +106,28 @@ export class Message {
    */
   @Column({ nullable: true })
   author?: string;
+
+  /**
+   * The chat, direction and author the engine reported, kept only when a `message:received` or `message:sent`
+   * handler filed the row under others or rewrote its `from` or `to`: a revoke, edit, reaction or receipt is judged
+   * by them, never by what the handler chose. Kept as well, `addressed`, when an API send was delivered to another
+   * chat than the one its caller addressed, which the row is filed under: a change is then judged by both. Null on
+   * every other row and on rows of earlier releases, which are judged by their own columns (a whatsapp-web.js one
+   * also by the chat its id names). The JSON null, which reads as null too, is the note {@link REQUESTED_ROW}.
+   * Never selected by default, so no API read returns the chat a handler moved the message away from.
+   */
+  @Column({ type: jsonColumnType(), nullable: true, select: false })
+  engineRef?: MessageEngineRef | null;
+
+  /**
+   * On the row of an API send whose message id the own-send echo's row took first: that id, while what this row holds
+   * (the media bytes, a quote, a poll) is not yet merged onto the echo row. The pending reaper's sweep merges it and
+   * drops this row, or, with the echo row gone, gives this row the id. Null on every other row. Never selected by
+   * default; the partial index keeps the sweep to the rows that carry it.
+   */
+  @Index('IDX_messages_echoOf', { where: '"echoOf" IS NOT NULL' })
+  @Column({ type: 'varchar', nullable: true, select: false })
+  echoOf?: string | null;
 
   @Column()
   from!: string;
@@ -123,18 +175,15 @@ export class Message {
   @Column({ nullable: true, transformer: NulFreeTransformer })
   mediaMimetype?: string;
 
+  // No standalone @Index here: status-only lookups are covered by IDX_messages_status_createdAt.
   @Column({
     type: 'varchar',
     default: MessageStatus.SENT,
   })
-  @Index()
   status!: MessageStatus;
 
-  // Standalone index for the createdAt-only range predicates of the stats aggregates — the
-  // composite above leads with sessionId, so it can't serve them (SQLite needs ANALYZE stats for
-  // a skip-scan; Postgres has none). The explicit name matches the migration that creates it on
-  // synchronize-disabled deployments, so both schema paths converge on one index.
+  // createdAt-only range predicates are served by the leading column of
+  // IDX_messages_createdAt_direction_sessionId, so no standalone createdAt index is needed.
   @CreateDateColumn()
-  @Index('IDX_messages_createdAt')
   createdAt!: Date;
 }

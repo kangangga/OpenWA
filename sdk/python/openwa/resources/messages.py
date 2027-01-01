@@ -15,6 +15,7 @@ from ..types import (
     StarMessageRequest,
     VotePollRequest,
     UnpinMessageRequest,
+    AlbumResponse,
     BatchCancelResponse,
     BatchStatusResponse,
     BulkMessageResponse,
@@ -34,11 +35,13 @@ from ..types import (
     SendBulkRequest,
     SendContactRequest,
     SendLocationRequest,
+    SendAlbumRequest,
     SendAudioRequest,
     SendMediaRequest,
     SendPollRequest,
     SendTemplateRequest,
     SendTextRequest,
+    StoreMessageMediaResponse,
     SuccessResult,
 )
 
@@ -58,6 +61,16 @@ class MessagesResource:
 
     def send_image(self, session_id: str, body: SendMediaRequest, *, idempotency_key: str | None = None) -> MessageResponse:
         return self._send_media(session_id, "send-image", body, idempotency_key=idempotency_key)
+
+    def send_album(self, session_id: str, body: SendAlbumRequest, *, idempotency_key: str | None = None) -> AlbumResponse:
+        """Send 2 to 30 photos as one album. Baileys only (whatsapp-web.js answers 501).
+
+        On a 409 with code ALBUM_PARTIALLY_SENT the error's body lists the photos that went out: check the chat rather
+        than sending the whole album again. An album takes as long as all its uploads, which can pass the client's
+        default 30 s ``timeout``: raise it for a long album, and pass an idempotency key so a retry cannot send it
+        twice.
+        """
+        return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/send-album", body=body, idempotency_key=idempotency_key)
 
     def send_video(self, session_id: str, body: SendMediaRequest, *, idempotency_key: str | None = None) -> MessageResponse:
         return self._send_media(session_id, "send-video", body, idempotency_key=idempotency_key)
@@ -90,10 +103,15 @@ class MessagesResource:
     def reply(self, session_id: str, body: ReplyMessageRequest, *, idempotency_key: str | None = None) -> MessageResponse:
         return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/reply", body=body, idempotency_key=idempotency_key)
 
-    def click_button(self, session_id: str, body: ClickButtonRequest) -> MessageResponse:
+    def click_button(
+        self, session_id: str, body: ClickButtonRequest, *, idempotency_key: str | None = None
+    ) -> MessageResponse:
         """Click a button on a WhatsApp Business prompt. Baileys only (whatsapp-web.js returns 501)."""
         return self._http.request(
-            "POST", f"/api/sessions/{quote_segment(session_id)}/messages/click-button", body=body
+            "POST",
+            f"/api/sessions/{quote_segment(session_id)}/messages/click-button",
+            body=body,
+            idempotency_key=idempotency_key,
         )
 
     def forward(self, session_id: str, body: ForwardMessageRequest, *, idempotency_key: str | None = None) -> MessageResponse:
@@ -134,11 +152,11 @@ class MessagesResource:
         return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/pin", body=body)
 
     def vote_poll(self, session_id: str, body: VotePollRequest) -> SuccessResult:
-        """Cast a vote on a poll. Not supported on the Baileys engine (501)."""
+        """Cast a vote on a poll. On Baileys, 501 for a poll in a channel, and up to OpenWA 0.42.1 for every poll."""
         return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/vote-poll", body=body)
 
     def star(self, session_id: str, body: StarMessageRequest) -> SuccessResult:
-        """Star or unstar a message. Best-effort on whatsapp-web.js."""
+        """Star or unstar a message. whatsapp-web.js answers 403 for one it will not star."""
         return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/star", body=body)
 
     def unpin(self, session_id: str, body: UnpinMessageRequest) -> SuccessResult:
@@ -153,6 +171,18 @@ class MessagesResource:
             f"/api/sessions/{quote_segment(session_id)}/messages/{quote_segment(chat_id)}/{quote_segment(message_id)}/media",
         )
         return {"data": data, "contentType": content_type}
+
+    def store_media(self, session_id: str, chat_id: str, message_id: str) -> StoreMessageMediaResponse:
+        """Fetch the file of an older message from WhatsApp and store it, after which ``media`` serves its bytes.
+
+        A file stored already is answered without asking WhatsApp. A download can pass the client's default 30 s
+        ``timeout``: raise it, or call again, which joins a download still running or finds the file stored. Requires
+        an OPERATOR-level key.
+        """
+        return self._http.request(
+            "POST",
+            f"/api/sessions/{quote_segment(session_id)}/messages/{quote_segment(chat_id)}/{quote_segment(message_id)}/media",
+        )
 
     def send_bulk(self, session_id: str, body: SendBulkRequest) -> BulkMessageResponse:
         return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/send-bulk", body=body)

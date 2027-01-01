@@ -25,7 +25,7 @@ test('the new chat search clear button is a small icon button that does not grow
 
 test('the active filter pill is heavier than the others, so it does not differ by colour alone', () => {
   const weight = (selector: string): number => {
-    const rule = new RegExp(`${selector.replace(/[.]/g, '\\.')}\\s*\\{([^}]*)\\}`).exec(css);
+    const rule = new RegExp(`${selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*\\{([^}]*)\\}`).exec(css);
     assert.ok(rule, `no rule for ${selector}`);
     return Number(/font-weight:\s*(\d+)/.exec(rule[1])?.[1]);
   };
@@ -124,8 +124,9 @@ test('the room is never narrower than its composer, so the emoji button cannot s
     return parts.length === 1 ? 2 * parts[0] : parts[0] + parts[1];
   };
   const pill = '.chats-page .message-input-pill';
+  const footer = sides(value('.chats-page .room-input-footer', 'padding-inline'));
   const floor =
-    sides(value('.chats-page .room-input-footer', 'padding-inline')) +
+    footer +
     2 * px(value('.chats-page .input-form', 'gap')) +
     px(value('.chats-page .btn-input-accessory', 'width')) +
     sides(value(pill, 'padding-inline')) +
@@ -135,8 +136,75 @@ test('the room is never narrower than its composer, so the emoji button cannot s
     px(value('.chats-page .btn-input-accessory.inside', 'width')) +
     px(value('.chats-page .btn-send-message', 'width'));
   assert.ok(px(value('.chats-page .chats-room', 'min-width')) >= floor, `the composer needs ${floor}px`);
+  // The canned replies button comes on top of that, and goes where the footer has no room for it.
+  const both = floor - footer + px(value(pill, 'gap')) + px(value('.chats-page .btn-input-accessory.inside', 'width'));
+  const gone = /@container \(max-width: (.+?)\) \{\s*\.chats-page \.btn-canned-replies \{\s*display: none/.exec(css);
+  assert.ok(gone, 'the canned replies button stays in a room of any width');
+  assert.ok(px(gone[1]) >= both, `with the canned replies button the footer needs ${both}px`);
+  assert.equal(value('.chats-page .room-input-footer', 'container-type'), 'inline-size');
   // The list column is what gives way when the room needs the width.
   assert.notEqual(value('.chats-page .chats-sidebar', 'flex-shrink'), '0');
+});
+
+// The last value a selector's own rules give a property.
+const declared = (selector: string, property: string): string => {
+  const found = rulesFor(selector)
+    .map(body => new RegExp(`(?:^|;)\\s*${property}:\\s*([^;]+)`).exec(body)?.[1].trim())
+    .filter((v): v is string => Boolean(v))
+    .pop();
+  assert.ok(found, `${selector} sets no ${property}`);
+  return found;
+};
+
+test('a one-line message field is centred on the buttons beside it, and a longer one grows away from them', () => {
+  const pill = '.chats-page .message-input-pill';
+  const field = `${pill} .message-text-input`;
+  // The field grows upwards: the form and the pill keep their buttons at its last line.
+  assert.equal(declared('.chats-page .input-form', 'align-items'), 'flex-end');
+  assert.equal(declared(pill, 'align-items'), 'flex-end');
+  const pillHeight = parseFloat(declared(pill, 'min-height'));
+  const inside = pillHeight - 2 * parseFloat(declared(pill, 'border'));
+  const lineHeight = declared(field, 'line-height');
+  // One line of text and its padding fill the inside of the pill exactly, so the text sits on the pill's middle.
+  assert.equal(declared(field, 'padding-block'), `calc((${inside}px - ${lineHeight}em) / 2)`);
+  // Each button is lifted by half of what the pill is higher than it is: centred on one line, and the same
+  // distance from the bottom edge beside several.
+  const lift = (selector: string, room: number) =>
+    assert.equal(
+      parseFloat(declared(selector, 'margin-block-end')),
+      (room - parseFloat(declared(selector, 'height'))) / 2,
+      selector,
+    );
+  lift('.chats-page .btn-input-accessory', pillHeight);
+  lift('.chats-page .btn-input-accessory.inside', inside);
+  assert.equal(parseFloat(declared('.chats-page .btn-send-message', 'height')), pillHeight);
+  // The field stops at whole lines, five of them, and scrolls from there.
+  assert.equal(declared(field, 'max-height'), `calc(${inside}px + 4 * ${lineHeight}em)`);
+  assert.equal(declared(field, 'overflow-y'), 'auto');
+});
+
+test('the placeholder of the message field stays on one line', () => {
+  // A textarea wraps its placeholder, and the wrapped lines count in the height the field is given: where the
+  // placeholder did not fit (a phone, the room beside the contact panel) the empty field was two lines high.
+  const placeholder = rulesFor('.chats-page .message-text-input::placeholder').join(';');
+  assert.match(placeholder, /white-space:\s*nowrap/);
+  assert.match(placeholder, /overflow:\s*hidden/);
+  assert.match(placeholder, /text-overflow:\s*ellipsis/);
+});
+
+test('the template list scrolls inside its picker, and has one highlight', () => {
+  // The picker's first line and its close button stay in place while the arrow keys walk a long list.
+  const composer = readFileSync(join(here, '..', 'components', 'chats', 'ChatComposer.tsx'), 'utf8');
+  assert.match(composer, /className="slash-template-head"/);
+  assert.match(composer, /className="btn-banner-close btn-close-slash"/);
+  assert.match(composer, /className="slash-template-list"/);
+  assert.equal(declared('.chats-page .slash-template-list', 'overflow-y'), 'auto');
+  assert.ok(declared('.chats-page .slash-template-list', 'max-height'));
+  const picker = rulesFor('.chats-page .composer-banner.slash-template-picker').join(';');
+  assert.doesNotMatch(picker, /overflow|max-height/);
+  // The pointer moves the same highlight the arrow keys do. A hover style of its own marks a second row.
+  assert.ok(rulesFor('.chats-page .slash-template-item.active').length > 0);
+  assert.equal(rulesFor('.chats-page .slash-template-item:hover').length, 0);
 });
 
 test('the band that swaps the panes beside the expanded navigation has no lower edge a zoomed width falls through', () => {
@@ -152,4 +220,13 @@ test('forced colours draw an edge around every message bubble, whose fill and sh
   assert.doesNotMatch(rulesFor('.chats-page .message-bubble')[0], /(?:^|;)\s*border:/);
   const forced = [...css.matchAll(/@media \(forced-colors: active\)\s*\{([\s\S]*?)\n\}/g)].map(m => m[1]).join('\n');
   assert.match(forced, /\.chats-page \.message-bubble\s*\{[^}]*border:\s*1px solid CanvasText/);
+});
+
+test('what stands in for the posts of a channel is centred in the pane, though the posts keep to its start edge', () => {
+  assert.equal(declared('.chats-page .messages-list', 'align-items'), 'flex-start');
+  // Each centres its own content, across a width it only has when it is stretched.
+  for (const note of ['messages-loading', 'messages-empty']) {
+    assert.equal(declared(`.chats-page .${note}`, 'align-items'), 'center');
+    assert.equal(declared(`.chats-page .messages-list > .${note}`, 'align-self'), 'stretch');
+  }
 });

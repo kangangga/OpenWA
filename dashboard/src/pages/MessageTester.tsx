@@ -1,18 +1,16 @@
-import { Fragment, useState, useEffect, useMemo, useRef, type ChangeEvent } from 'react';
+import { Fragment, useCallback, useState, useEffect, useMemo, useRef, type ChangeEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Send, CheckCircle, XCircle, Loader2, Upload, X, Plus, AlertCircle } from 'lucide-react';
-import {
-  messageApi,
-  contactApi,
-  type SendMediaPayload,
-  type MessageResponse,
-  type BatchStatus,
-  type BatchStatusResponse,
-} from '../services/api';
+import { messageApi, contactApi, type SendMediaPayload, type MessageResponse } from '../services/api';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
-import { useRole } from '../hooks/useRole';
-import { useSessionsQuery, useSessionGroupsQuery } from '../hooks/queries';
-import { parseBulkRecipients, BULK_MAX_RECIPIENTS, BULK_RECIPIENTS_FILE_MAX_BYTES } from '../utils/bulkRecipients';
+import { useDeniedPermissions, useRole } from '../hooks/useRole';
+import { useSessionsQuery, useSessionGroupsQuery, useTemplatesQuery } from '../hooks/queries';
+import {
+  countLinesLeftOut,
+  parseBulkRecipients,
+  BULK_MAX_RECIPIENTS,
+  BULK_RECIPIENTS_FILE_MAX_BYTES,
+} from '../utils/bulkRecipients';
 import {
   BULK_CAPTION_MAX_LENGTH,
   BULK_INLINE_MEDIA_MAX_BYTES,
@@ -29,17 +27,22 @@ import {
 } from '../utils/bulkMedia';
 import { PageHeader } from '../components/PageHeader';
 import { GroupPicker } from '../components/GroupPicker';
+import { BatchPanel, type BatchState, type SentBatch } from '../components/BatchPanel';
 import { groupLabel, isGatewayRefusal, planGroupSend } from '../utils/groupSelection';
-import { normalizePhoneText } from '../utils/phone';
+import { normalizePhoneDigits } from '../utils/phone';
 import { sendSequentially } from '../utils/sendSequentially';
 import { keepsSameKey } from '../utils/authLifecycle';
+import { placeholderTokens, renderTemplateText, type SlashTemplate } from '../utils/templateSlash';
+import { isUncertainSendOutcome, mintIdempotencyKey, shouldRetainRetryKey } from '../utils/composerSend';
+import { formatSessionStatus } from '../utils/sessionDisplay';
 import './MessageTester.css';
 import { MEDIA_UPLOAD_MAX_BYTES } from '../utils/mediaUpload';
+import { wordReadError } from '../utils/timeoutText';
 
 interface ApiResponse {
   success: boolean;
   messageId?: string;
-  /** Bulk sends return 202 + a batch instead of a messageId; the panel polls its progress. */
+  /** Bulk sends return 202 + a batch instead of a messageId; its BatchPanel polls the progress. */
   batchId?: string;
   timestamp: string;
   error?: string;
@@ -47,6 +50,8 @@ interface ApiResponse {
   // request was made (the recipient pre-check below short-circuits) — the panel then shows the
   // outcome without a code rather than inventing one.
   status?: number;
+  /** True when 503/408/504 or client timeout left delivery unconfirmed. */
+  uncertain?: boolean;
   groups?: {
     sent: number;
     total: number;
@@ -58,7 +63,14 @@ interface ApiResponse {
   };
 }
 
+/** What a send asked for: all of it but its file as one text, and the content of the file. */
+interface SentForm {
+  form: string;
+  file: string | undefined;
+}
+
 const GROUP_SEND_DELAY_MS = 3000;
+const AWAY_SESSION_REFRESH_MS = 5000;
 
 const messageTypes = [
   'text',
@@ -76,6 +88,8 @@ const messageTypes = [
 
 // The types that share the media upload/URL block (base64 XOR url + mimetype).
 const mediaMessageTypes: readonly string[] = ['image', 'video', 'audio', 'document', 'sticker'];
+// The types that send the text field, which they share: what it holds stays there when the type changes.
+const textMessageTypes: readonly string[] = ['text', 'image', 'video', 'document', 'bulk'];
 
 // The gateway's @MaxLength bounds on the single-send bodies. A multi-group send repeats one body per group,
 // so a body over any of them would be refused once per group.
@@ -118,37 +132,54 @@ const fallbackMime: Record<(typeof messageTypes)[number], string> = {
   bulk: 'application/octet-stream',
 };
 
-// Batch statuses that stop the progress polling (mirrors the backend BatchStatus enum).
-const TERMINAL_BATCH_STATUSES: readonly BatchStatus[] = ['completed', 'cancelled', 'failed'];
-
 // The digits of a typed number for the number check, or null past the longest phone number (E.164, 15 digits). A space
 // is number formatting, so two numbers pasted with one between them read as one run, which is no number to look up.
 // A leading 00 is the international exit code (no number starts with 0): dropped before measuring, as the Number
 // Checker drops it.
 const PHONE_DIGITS_MAX = 15;
-// Whether a recipient field names anything: a digit to look up, or an @ of a chat id. With neither, the number check
-// went out as GET .../contacts/check/, which the gateway routes to the contact read of the id "check".
-const namesRecipient = (text: string): boolean => /[0-9@]/.test(normalizePhoneText(text));
+// The chat a recipient field names: a chat id as it is, a number by its digits.
+const chatTyped = (text: string): string => (text.includes('@') ? text.trim() : normalizePhoneDigits(text));
+// Whether a recipient field names anything: a digit to look up once the exit code is dropped, or an @ of a chat id as
+// typed, which is how the send reads it. With neither, the number check went out as GET .../contacts/check/, which the
+// gateway routes to the contact read of the id "check".
+const namesRecipient = (text: string): boolean => chatTyped(text) !== '';
 const phoneDigits = (text: string): string | null => {
-  let digits = normalizePhoneText(text).replace(/[^0-9]/g, '');
-  if (digits.startsWith('00') && digits.length >= 12) digits = digits.slice(2);
+  const digits = normalizePhoneDigits(text);
   return digits.length > PHONE_DIGITS_MAX ? null : digits;
 };
+
+// A template as the text field holds it: a textarea reads every line break as a line feed.
+const templateText = (template: SlashTemplate): string => renderTemplateText(template).replace(/\r\n?/g, '\n');
 
 export function MessageTester() {
   const { t } = useTranslation();
   useDocumentTitle(t('messageTester.title'));
   const { canWrite } = useRole();
+  const deniedPermissions = useDeniedPermissions();
+  const canReadContacts = !deniedPermissions.includes('contacts:read');
+  const canReadGroups = !deniedPermissions.includes('groups:read');
+  const canReadMessages = !deniedPermissions.includes('messages:read');
+  const availableMessageTypes = useMemo(
+    () => (canReadMessages ? messageTypes : messageTypes.filter(type => type !== 'forward')),
+    [canReadMessages],
+  );
   const { data: allSessions = [], isLoading: loadingSessions, error: sessionsError } = useSessionsQuery();
   // A read that never produced a list is not "no ready sessions"; a failed refetch keeps the cached one.
   const sessionsFailed = !!sessionsError && allSessions.length === 0;
-  const sessions = allSessions.filter(s => s.status === 'ready');
   const [session, setSession] = useState('');
+  const chosenSession = allSessions.find(s => s.id === session);
+  const sessionReady = chosenSession?.status === 'ready';
+  const sessionAway = !!chosenSession && !sessionReady;
+  // Send waits for the chosen session, so the list is read again until it is back.
+  useSessionsQuery(AWAY_SESSION_REFRESH_MS, sessionAway);
+  const sessions = allSessions.filter(s => s.status === 'ready' || s === chosenSession);
   const [recipient, setRecipient] = useState('');
   const [recipientType, setRecipientType] = useState<'personal' | 'group'>('personal');
   const [selectedGroups, setSelectedGroups] = useState<string[]>([]);
   const [groupSendProgress, setGroupSendProgress] = useState<{ current: number; total: number } | null>(null);
   const [groupSendCancelling, setGroupSendCancelling] = useState(false);
+  const groupCancelRef = useRef<HTMLButtonElement>(null);
+  const responseTitleRef = useRef<HTMLHeadingElement>(null);
   const groupSendAbort = useRef<AbortController | null>(null);
   const [messageType, setMessageType] = useState<(typeof messageTypes)[number]>('text');
   const [content, setContent] = useState('');
@@ -187,30 +218,60 @@ export function MessageTester() {
   const [forwardMessageId, setForwardMessageId] = useState('');
   const [bulkRecipients, setBulkRecipients] = useState('');
   const [bulkDelay, setBulkDelay] = useState('');
+  // The gateway's own defaults. Both are always sent, so what the form shows is what the batch runs with.
+  const [bulkRandomizeDelay, setBulkRandomizeDelay] = useState(true);
+  const [bulkStopOnError, setBulkStopOnError] = useState(false);
+  const [insertedTemplate, setInsertedTemplate] = useState<{ id: string; text: string } | null>(null);
   const [bulkMediaKind, setBulkMediaKind] = useState<BulkMediaKind>('document');
   const [bulkMediaKindChosen, setBulkMediaKindChosen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const sendingRef = useRef(false);
   const [response, setResponse] = useState<ApiResponse | null>(null);
-  // Live bulk-batch progress, polled every ~2s while the batch runs (see startBatchPolling).
-  const [batchStatus, setBatchStatus] = useState<BatchStatusResponse | null>(null);
-  const [batchCancelling, setBatchCancelling] = useState(false);
-  const [batchError, setBatchError] = useState<string | null>(null);
-  const batchPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  // The session a running batch belongs to: the user may switch the selector mid-batch, and
-  // poll/cancel must keep addressing the session the batch was created on.
-  const batchSessionRef = useRef('');
+  // The batches on the page, the newest first. A send takes away the ones that have ended; one that still runs keeps
+  // its progress and its Cancel beside the answer to whatever is sent next.
+  const [batches, setBatches] = useState<(SentBatch & SentForm & { state: BatchState })[]>([]);
+  const setBatchState = useCallback(
+    (batchId: string, state: BatchState) =>
+      setBatches(prev => prev.map(batch => (batch.batchId === batchId ? { ...batch, state } : batch))),
+    [],
+  );
 
   const {
     data: groups = [],
     isLoading: loadingGroups,
     isError: groupsFailed,
-  } = useSessionGroupsQuery(session, recipientType === 'group');
+  } = useSessionGroupsQuery(session, canReadGroups && recipientType === 'group' && sessionReady);
 
-  // Also re-picks when the chosen session leaves the ready list on a refetch: the select would show
-  // the first option while every send still went to the dropped one.
+  const canUseTemplates = canWrite && !!session && !deniedPermissions.includes('templates:read');
+  const templatesQuery = useTemplatesQuery(session, canUseTemplates && messageType === 'bulk');
+  const templates = templatesQuery.data ?? [];
+  // The template the text still ends with as it was inserted. Compared by its text, so neither another session nor an
+  // edit of the saved template lets it pass for the sender's own words.
+  const untouchedTemplate =
+    insertedTemplate && content.trimEnd().endsWith(insertedTemplate.text) ? insertedTemplate : null;
+  // Another choice takes the place of an untouched template; whatever was typed or edited stays above it.
+  const insertTemplate = (id: string) => {
+    const typed = content.trimEnd();
+    const kept = typed.slice(0, typed.length - (untouchedTemplate?.text.length ?? 0)).trimEnd();
+    const chosen = templates.find(template => template.id === id);
+    const text = chosen ? templateText(chosen) : '';
+    setContent([kept, text].filter(Boolean).join('\n\n'));
+    setInsertedTemplate(chosen ? { id, text } : null);
+  };
+
   useEffect(() => {
-    if (!sessions.some(s => s.id === session)) setSession(sessions[0]?.id ?? '');
-  }, [sessions, session]);
+    if (!canReadGroups && recipientType === 'group') setRecipientType('personal');
+  }, [canReadGroups, recipientType]);
+
+  useEffect(() => {
+    if (!canReadMessages && messageType === 'forward') setMessageType('text');
+  }, [canReadMessages, messageType]);
+
+  // Also re-picks when the chosen session is gone from the list: the select would show the first option while every
+  // send still went to that one. One that is only away stays: a switch would send the same message from another account.
+  useEffect(() => {
+    if (!chosenSession) setSession(allSessions.find(s => s.status === 'ready')?.id ?? '');
+  }, [allSessions, chosenSession]);
 
   useEffect(() => {
     setSelectedGroups([]);
@@ -218,52 +279,23 @@ export function MessageTester() {
 
   useEffect(() => () => groupSendAbort.current?.abort(), []);
 
-  const stopBatchPolling = () => {
-    if (batchPollRef.current) {
-      clearInterval(batchPollRef.current);
-      batchPollRef.current = null;
-    }
-  };
-
-  // Stop polling on unmount; the batch itself keeps running server-side regardless. A send-bulk still
-  // in flight at unmount resolves later, so startBatchPolling must refuse to start once unmounted.
   // Reset on every mount: StrictMode runs mount, unmount, mount.
   const unmountedRef = useRef(false);
   const sendGenerationRef = useRef(0);
+  const bulkRecipientList = useMemo(() => parseBulkRecipients(bulkRecipients), [bulkRecipients]);
+  // The key of a send that may have gone out, beside what it asked for. Only the next send compares the two: an edit
+  // taken back leaves it the same send, and the key has to outlast that.
+  const retrySendKeyRef = useRef<(SentForm & { key: string }) | null>(null);
+  const retryGroupKeysRef = useRef<(SentForm & { keys: Map<string, string> }) | null>(null);
+  const retryBatchRef = useRef<(SentForm & { batchId: string }) | null>(null);
+
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
       unmountedRef.current = true;
       sendGenerationRef.current += 1;
-      stopBatchPolling();
     };
   }, []);
-
-  const startBatchPolling = (batchSessionId: string, batchId: string) => {
-    stopBatchPolling();
-    if (unmountedRef.current) return;
-    const timer = setInterval(async () => {
-      try {
-        const status = await messageApi.getBatchStatus(batchSessionId, batchId);
-        // Polling was stopped (a cancel, a terminal status, a new batch, unmount) while this read
-        // was in flight: its snapshot is older than what is on screen.
-        if (batchPollRef.current !== timer) return;
-        setBatchStatus(status);
-        if (TERMINAL_BATCH_STATUSES.includes(status.status)) stopBatchPolling();
-      } catch (err) {
-        if (batchPollRef.current !== timer) return;
-        // A 404 (the batch or its session was deleted) or 403 (the key lost access) is permanent: stop
-        // and say so. A transient failure (network blip, backend restart, 5xx, 408, 429) must not kill
-        // progress tracking.
-        const status = (err as { status?: number }).status;
-        if (status === 404 || status === 403) {
-          stopBatchPolling();
-          setBatchError(err instanceof Error ? err.message : t('messageTester.sendFailed'));
-        }
-      }
-    }, 2000);
-    batchPollRef.current = timer;
-  };
 
   const handleBulkFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -284,27 +316,13 @@ export function MessageTester() {
     reader.onload = () => {
       const text = reader.result;
       if (typeof text !== 'string' || !text.trim()) return;
-      setBulkRecipients(prev => (prev.trim() ? `${prev.trimEnd()}\n` : '') + text.trim());
+      // An empty line above it keeps the header of the file apart from the recipients that are there already.
+      setBulkRecipients(prev => (prev.trim() ? `${prev.trimEnd()}\n\n` : '') + text.trim());
     };
     reader.onerror = () => {
       setResponse({ success: false, timestamp: new Date().toISOString(), error: t('messageTester.fileReadError') });
     };
     reader.readAsText(file);
-  };
-
-  const handleCancelBatch = async () => {
-    if (!batchStatus || !batchSessionRef.current) return;
-    setBatchCancelling(true);
-    setBatchError(null);
-    try {
-      const status = await messageApi.cancelBatch(batchSessionRef.current, batchStatus.batchId);
-      setBatchStatus(prev => (prev ? { ...prev, ...status } : prev));
-      stopBatchPolling();
-    } catch (err) {
-      setBatchError(err instanceof Error ? err.message : t('messageTester.sendFailed'));
-    } finally {
-      setBatchCancelling(false);
-    }
   };
 
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -345,7 +363,7 @@ export function MessageTester() {
   };
 
   const isMediaMessageType = mediaMessageTypes.includes(messageType);
-  const bulkRecipientList = useMemo(() => parseBulkRecipients(bulkRecipients), [bulkRecipients]);
+  const linesLeftOut = useMemo(() => countLinesLeftOut(bulkRecipients), [bulkRecipients]);
   const pollOptionsFilled = pollOptions.map(o => o.trim()).filter(o => o.length > 0);
   const lat = parseFloat(latitude);
   const lng = parseFloat(longitude);
@@ -365,6 +383,16 @@ export function MessageTester() {
     bulkAttachment !== null && bulkAttachment.kind !== 'audio' && captionLength(content) > BULK_CAPTION_MAX_LENGTH;
   // Without an attachment every item is a text message, under the same bound as a single text send.
   const bulkTextTooLong = bulkAttachment === null && captionLength(content) > MESSAGE_TEXT_MAX_LENGTH;
+  // This page sends no variables, so a placeholder reaches the recipient as it is written. As in the chat composer, a
+  // template left as it was inserted is not sent, and once it is edited the text is the sender's.
+  const templateUnfilled =
+    textMessageTypes.includes(messageType) &&
+    !!untouchedTemplate &&
+    placeholderTokens(untouchedTemplate.text).length > 0;
+  const placeholderHint =
+    (messageType === 'bulk' || insertedTemplate) && placeholderTokens(content).length > 0
+      ? t('chats.slash.needsVars')
+      : '';
 
   // The text field goes out as the caption on image and video and as the filename on a document.
   const mediaContentMax =
@@ -417,28 +445,80 @@ export function MessageTester() {
       bulkRecipientList.length <= BULK_MAX_RECIPIENTS &&
       (delayMs === undefined || (!Number.isNaN(delayMs) && delayMs >= 1000 && delayMs <= 60000));
   }
+  if (templateUnfilled) formValid = false;
 
-  // A personal recipient is only the default chat a forward is taken from, so a forward from a named chat uses none.
-  const recipientUnused = messageType === 'forward' && recipientType !== 'group' && forwardFrom.trim().length > 0;
+  // A recipient is only the default chat a forward is taken from, so a forward from a named chat uses none.
+  const recipientUnused = messageType === 'forward' && forwardFrom.trim().length > 0;
 
-  // A new send replaces the batch on screen, so it waits for an in-flight cancel: the cancel's answer
-  // would otherwise be merged into the newer batch and stop its progress polling.
+  // What a send asks for. Made of what goes out and not of every field: one left over from another type or from an
+  // attachment that is gone again leaves it the same send.
+  const fieldsSent: Partial<Record<(typeof messageTypes)[number], unknown[]>> = {
+    location: [lat, lng, locationDescription.trim(), locationAddress.trim()],
+    contact: [contactName.trim(), contactNumber.trim()],
+    poll: [pollQuestion.trim(), pollOptionsFilled, allowMultipleAnswers],
+    forward: [forwardFrom.trim(), chatTyped(forwardTo), forwardMessageId.trim()],
+  };
+  const contentForm = JSON.stringify([
+    session,
+    messageType,
+    textMessageTypes.includes(messageType) && content,
+    isMediaMessageType && [mediaUrl.trim(), mediaFile?.mimetype],
+    fieldsSent[messageType],
+  ]);
+  const sendForm = JSON.stringify([contentForm, recipientUnused || chatTyped(recipient)]);
+  const bulkForm = useMemo(
+    () =>
+      JSON.stringify([
+        session,
+        bulkRecipientList,
+        buildBulkMessages(
+          [''],
+          content,
+          toBulkAttachment(bulkMediaKind, mediaFile && { ...mediaFile, base64: '' }, mediaUrl),
+        ),
+        delayMs,
+        bulkRandomizeDelay,
+        bulkStopOnError,
+      ]),
+    [
+      session,
+      bulkRecipientList,
+      content,
+      bulkMediaKind,
+      mediaFile,
+      mediaUrl,
+      delayMs,
+      bulkRandomizeDelay,
+      bulkStopOnError,
+    ],
+  );
+  /** An earlier send, if the page would ask for the same again. */
+  const sameSend = <T extends SentForm>(sent: T | null, form: string): T | null =>
+    sent?.form === form && sent.file === mediaFile?.base64 ? sent : null;
+
+  // The gateway takes the same list twice, so another press would reach everybody in it again. A key without
+  // messages:read never sees its batch end, and is not held.
+  const sameBatchRuns =
+    messageType === 'bulk' &&
+    canReadMessages &&
+    batches.some(batch => batch.state === 'running' && sameSend(batch, bulkForm));
+
   const isSendDisabled =
     !canWrite ||
     isLoading ||
-    batchCancelling ||
-    !session ||
+    sameBatchRuns ||
+    !sessionReady ||
     !formValid ||
     (messageType !== 'bulk' &&
       !recipientUnused &&
       (recipientType === 'group' ? selectedGroups.length === 0 : !namesRecipient(recipient)));
 
   // Says why Send is held when a field runs past its bound, counted the way `formValid` counts it.
-  const tooLongHint = (value: string, max: number) => {
+  const tooLongHint = (value: string, max: number, otherwise = '') => {
     const count = captionLength(value);
     return (
       <span className="hint error" role="status">
-        {count > max ? t('common.fieldTooLong', { max, count }) : ''}
+        {count > max ? t('common.fieldTooLong', { max, count }) : otherwise}
       </span>
     );
   };
@@ -453,12 +533,18 @@ export function MessageTester() {
     const controller = new AbortController();
     groupSendAbort.current = controller;
     const labels = new Map(groups.map(group => [group.id, groupLabel(group)]));
+    let anyUncertain = false;
     try {
       const outcome = await sendSequentially(
         chatIds,
         async chatId => {
-          const result = await sendTo(chatId);
-          if (!result.messageId) throw new Error(t('messageTester.sendFailed'));
+          try {
+            const result = await sendTo(chatId);
+            if (typeof result.messageId !== 'string') throw new Error(t('messageTester.sendFailed'));
+          } catch (err) {
+            if (isUncertainSendOutcome(err)) anyUncertain = true;
+            throw err;
+          }
         },
         {
           delayMs: GROUP_SEND_DELAY_MS,
@@ -469,10 +555,11 @@ export function MessageTester() {
           },
         },
       );
-      if (!isCurrent()) return;
+      if (!isCurrent()) return outcome;
       setResponse({
         success: outcome.sent === chatIds.length,
         timestamp: new Date().toISOString(),
+        uncertain: anyUncertain || undefined,
         groups: {
           sent: outcome.sent,
           total: chatIds.length,
@@ -486,10 +573,15 @@ export function MessageTester() {
           refusedWith: outcome.stoppedBy === 'refusal' ? outcome.failures.at(-1)?.status : undefined,
         },
       });
+      return outcome;
     } finally {
       if (groupSendAbort.current === controller) {
         groupSendAbort.current = null;
         if (!unmountedRef.current) {
+          // The end of the run takes its Cancel away, and the focus on that would fall to the page.
+          if (document.activeElement === groupCancelRef.current) {
+            responseTitleRef.current?.focus({ preventScroll: true });
+          }
           setGroupSendProgress(null);
           setGroupSendCancelling(false);
         }
@@ -503,8 +595,10 @@ export function MessageTester() {
   };
 
   const handleSend = async () => {
+    if (sendingRef.current) return;
     const targetId = recipientType === 'group' ? (selectedGroups[0] ?? '') : recipient;
     if (!session || (messageType !== 'bulk' && !targetId && !recipientUnused)) return;
+    sendingRef.current = true;
     const generation = ++sendGenerationRef.current;
     const sameKey = keepsSameKey();
     const isCurrent = () => !unmountedRef.current && generation === sendGenerationRef.current && sameKey();
@@ -516,10 +610,7 @@ export function MessageTester() {
     };
     setIsLoading(true);
     setResponse(null);
-    // An earlier batch keeps running server-side, but its polling must not overwrite this response.
-    stopBatchPolling();
-    setBatchStatus(null);
-    setBatchError(null);
+    setBatches(prev => prev.filter(batch => batch.state !== 'ended'));
 
     try {
       // For a personal recipient, let the engine resolve the number to its canonical chat id rather
@@ -532,46 +623,98 @@ export function MessageTester() {
         chatId = targetId.trim();
       } else if (messageType !== 'bulk' && recipientType !== 'group' && !recipientUnused) {
         const digits = phoneDigits(targetId);
-        const resolved = digits === null ? null : await contactApi.checkNumber(session, digits);
-        assertCurrent();
-        if (!resolved?.exists || !resolved.whatsappId) {
+        if (digits === null) {
           setResponse({
             success: false,
             timestamp: new Date().toISOString(),
-            error:
-              digits === null
-                ? t('messageTester.tooLong', { max: PHONE_DIGITS_MAX })
-                : t('messageTester.notOnWhatsApp'),
+            error: t('messageTester.tooLong', { max: PHONE_DIGITS_MAX }),
           });
           return;
         }
-        chatId = resolved.whatsappId;
+        if (!digits) {
+          setResponse({
+            success: false,
+            timestamp: new Date().toISOString(),
+            error: t('messageTester.notOnWhatsApp'),
+          });
+          return;
+        }
+        if (canReadContacts) {
+          const resolved = await contactApi.checkNumber(session, digits);
+          assertCurrent();
+          if (!resolved.exists || !resolved.whatsappId) {
+            setResponse({
+              success: false,
+              timestamp: new Date().toISOString(),
+              error: t('messageTester.notOnWhatsApp'),
+            });
+            return;
+          }
+          chatId = resolved.whatsappId;
+        } else {
+          chatId = `${digits}@c.us`;
+        }
       }
 
       // Bulk is a batch, not a single send: 202 + batchId, then poll progress until terminal.
       if (messageType === 'bulk') {
-        const batch = await messageApi.sendBulk(session, {
-          messages: buildBulkMessages(bulkRecipientList, content, bulkAttachment),
-          ...(delayMs !== undefined ? { options: { delayBetweenMessages: delayMs } } : {}),
-        });
+        const sentForm: SentForm = { form: bulkForm, file: mediaFile?.base64 };
+        const reusedBatch = sameSend(retryBatchRef.current, bulkForm);
+        const batchId = reusedBatch ? reusedBatch.batchId : mintIdempotencyKey();
+        retryBatchRef.current = null;
+        const messages = buildBulkMessages(bulkRecipientList, content, bulkAttachment);
+        let acceptedBatchId: string;
+        let totalMessages = messages.length;
+        try {
+          const batch = await messageApi.sendBulk(session, {
+            batchId,
+            messages,
+            options: {
+              delayBetweenMessages: delayMs,
+              randomizeDelay: bulkRandomizeDelay,
+              stopOnError: bulkStopOnError,
+            },
+          });
+          acceptedBatchId = batch.batchId;
+          totalMessages = batch.totalMessages;
+        } catch (err) {
+          const status = (err as { status?: number } | null)?.status;
+          const message = err instanceof Error ? err.message : '';
+          // The gateway has it from a request whose answer got lost, which may be one the browser repeated by itself.
+          if (status === 400 && message.includes(batchId)) {
+            acceptedBatchId = batchId;
+          } else {
+            // A refused retry says nothing about the first attempt, so its ID stays until an answer names the batch. The
+            // batch that filled the last place can be this one: the browser repeats a request that lost its connection.
+            const unsettled = reusedBatch !== null || isUncertainSendOutcome(err) || status === 429;
+            if (isCurrent() && unsettled && !(status === 503 && message.includes(batchId))) {
+              retryBatchRef.current = { ...sentForm, batchId };
+            }
+            throw err;
+          }
+        }
         assertCurrent();
-        batchSessionRef.current = session;
-        setResponse({ success: true, timestamp: new Date().toISOString(), batchId: batch.batchId });
-        setBatchStatus({
-          batchId: batch.batchId,
-          status: 'pending',
-          progress: { total: batch.totalMessages, sent: 0, failed: 0, pending: batch.totalMessages, cancelled: 0 },
-          results: [],
-        });
-        startBatchPolling(session, batch.batchId);
+        setResponse({ success: true, timestamp: new Date().toISOString(), batchId: acceptedBatchId });
+        setBatches(prev => [
+          {
+            ...sentForm,
+            batchId: acceptedBatchId,
+            sessionId: session,
+            recipients: bulkRecipientList,
+            total: totalMessages,
+            stopOnError: bulkStopOnError,
+            state: 'running',
+          },
+          ...prev,
+        ]);
         return;
       }
 
-      const sendTo = async (target: string): Promise<MessageResponse> => {
+      const sendTo = async (target: string, idempotencyKey: string): Promise<MessageResponse> => {
         assertCurrent();
         switch (messageType) {
           case 'text':
-            return messageApi.sendText(session, target, content);
+            return messageApi.sendText(session, target, content, idempotencyKey);
           case 'image':
           case 'video':
           case 'audio':
@@ -583,35 +726,47 @@ export function MessageTester() {
               : { url: mediaUrl.trim() };
             if ((messageType === 'image' || messageType === 'video') && content) payload.caption = content;
             if (messageType === 'document' && content) payload.filename = content;
-            return messageApi.sendMedia(session, target, messageType, payload);
+            return messageApi.sendMedia(session, target, messageType, payload, idempotencyKey);
           }
           case 'sticker': {
             const payload: SendMediaPayload = mediaFile
               ? { base64: mediaFile.base64, mimetype: mediaFile.mimetype }
               : { url: mediaUrl.trim() };
-            return messageApi.sendSticker(session, target, payload);
+            return messageApi.sendSticker(session, target, payload, idempotencyKey);
           }
           case 'location':
-            return messageApi.sendLocation(session, {
-              chatId: target,
-              latitude: lat,
-              longitude: lng,
-              ...(locationDescription.trim() ? { description: locationDescription.trim() } : {}),
-              ...(locationAddress.trim() ? { address: locationAddress.trim() } : {}),
-            });
+            return messageApi.sendLocation(
+              session,
+              {
+                chatId: target,
+                latitude: lat,
+                longitude: lng,
+                ...(locationDescription.trim() ? { description: locationDescription.trim() } : {}),
+                ...(locationAddress.trim() ? { address: locationAddress.trim() } : {}),
+              },
+              idempotencyKey,
+            );
           case 'contact':
-            return messageApi.sendContact(session, {
-              chatId: target,
-              contactName: contactName.trim(),
-              contactNumber: contactNumber.trim(),
-            });
+            return messageApi.sendContact(
+              session,
+              {
+                chatId: target,
+                contactName: contactName.trim(),
+                contactNumber: contactNumber.trim(),
+              },
+              idempotencyKey,
+            );
           case 'poll':
-            return messageApi.sendPoll(session, {
-              chatId: target,
-              name: pollQuestion.trim(),
-              options: pollOptionsFilled,
-              ...(allowMultipleAnswers ? { allowMultipleAnswers: true } : {}),
-            });
+            return messageApi.sendPoll(
+              session,
+              {
+                chatId: target,
+                name: pollQuestion.trim(),
+                options: pollOptionsFilled,
+                ...(allowMultipleAnswers ? { allowMultipleAnswers: true } : {}),
+              },
+              idempotencyKey,
+            );
           case 'forward': {
             // toChatId passes through as-is when it is a full chat ID; a bare number is resolved
             // through the same check-number flow as the main recipient.
@@ -619,17 +774,26 @@ export function MessageTester() {
             if (!toChatId.includes('@')) {
               const digits = phoneDigits(toChatId);
               if (digits === null) throw new Error(t('messageTester.tooLong', { max: PHONE_DIGITS_MAX }));
-              const resolvedTo = await contactApi.checkNumber(session, digits);
-              assertCurrent();
-              if (!resolvedTo.exists || !resolvedTo.whatsappId) throw new Error(t('messageTester.notOnWhatsApp'));
-              toChatId = resolvedTo.whatsappId;
+              if (!digits) throw new Error(t('messageTester.notOnWhatsApp'));
+              if (canReadContacts) {
+                const resolvedTo = await contactApi.checkNumber(session, digits);
+                assertCurrent();
+                if (!resolvedTo.exists || !resolvedTo.whatsappId) throw new Error(t('messageTester.notOnWhatsApp'));
+                toChatId = resolvedTo.whatsappId;
+              } else {
+                toChatId = `${digits}@c.us`;
+              }
             }
-            return messageApi.forward(session, {
-              // An empty fromChatId defaults to the current (already resolved) recipient.
-              fromChatId: forwardFrom.trim() || target,
-              toChatId,
-              messageId: forwardMessageId.trim(),
-            });
+            return messageApi.forward(
+              session,
+              {
+                // An empty fromChatId defaults to the current (already resolved) recipient.
+                fromChatId: forwardFrom.trim() || target,
+                toChatId,
+                messageId: forwardMessageId.trim(),
+              },
+              idempotencyKey,
+            );
           }
           default:
             throw new Error(`Unsupported message type: ${messageType}`);
@@ -638,15 +802,66 @@ export function MessageTester() {
 
       const plan = recipientType === 'group' ? planGroupSend(selectedGroups, messageType) : null;
       if (plan?.mode === 'sequential') {
-        await sendToGroups(plan.chatIds, sendTo, isCurrent);
+        const nextGroupKeys = new Map(sameSend(retryGroupKeysRef.current, contentForm)?.keys);
+        retryGroupKeysRef.current = null;
+        const outcome = await sendToGroups(
+          plan.chatIds,
+          async target => {
+            const key = nextGroupKeys.get(target) ?? mintIdempotencyKey();
+            nextGroupKeys.delete(target);
+            try {
+              return await sendTo(target, key);
+            } catch (err) {
+              if (shouldRetainRetryKey(err)) {
+                nextGroupKeys.set(target, key);
+              }
+              throw err;
+            }
+          },
+          isCurrent,
+        );
+        if (isCurrent()) {
+          retryGroupKeysRef.current =
+            nextGroupKeys.size > 0 ? { form: contentForm, file: mediaFile?.base64, keys: nextGroupKeys } : null;
+          if (outcome && outcome.sent > 0 && outcome.sent < plan.chatIds.length) {
+            const remaining = new Set([...outcome.failures.map(failure => failure.target), ...outcome.notAttempted]);
+            setSelectedGroups(prev => prev.filter(id => remaining.has(id)));
+          }
+        }
         return;
       }
 
-      const result = await sendTo(chatId);
+      const isGroupSingle = recipientType === 'group' && !recipientUnused;
+      const file = mediaFile?.base64;
+      const existingGroupKeys = new Map(sameSend(retryGroupKeysRef.current, contentForm)?.keys);
+      const idempotencyKey =
+        (isGroupSingle ? existingGroupKeys.get(chatId) : sameSend(retrySendKeyRef.current, sendForm)?.key) ??
+        mintIdempotencyKey();
+      if (isGroupSingle) {
+        existingGroupKeys.delete(chatId);
+        retryGroupKeysRef.current =
+          existingGroupKeys.size > 0 ? { form: contentForm, file, keys: existingGroupKeys } : null;
+      } else {
+        retrySendKeyRef.current = null;
+      }
+      let result: MessageResponse;
+      try {
+        result = await sendTo(chatId, idempotencyKey);
+      } catch (err) {
+        if (isCurrent() && shouldRetainRetryKey(err)) {
+          if (isGroupSingle) {
+            existingGroupKeys.set(chatId, idempotencyKey);
+            retryGroupKeysRef.current = { form: contentForm, file, keys: existingGroupKeys };
+          } else {
+            retrySendKeyRef.current = { form: sendForm, file, key: idempotencyKey };
+          }
+        }
+        throw err;
+      }
       assertCurrent();
 
       setResponse({
-        success: !!result.messageId,
+        success: typeof result.messageId === 'string',
         messageId: result.messageId,
         timestamp: result.timestamp ? new Date(result.timestamp * 1000).toISOString() : new Date().toISOString(),
       });
@@ -657,20 +872,13 @@ export function MessageTester() {
         timestamp: new Date().toISOString(),
         error: err instanceof Error ? err.message : t('messageTester.sendFailed'),
         status: err instanceof Error ? (err as Error & { status?: number }).status : undefined,
+        uncertain: isUncertainSendOutcome(err) || undefined,
       });
     } finally {
+      sendingRef.current = false;
       if (!unmountedRef.current && generation === sendGenerationRef.current) setIsLoading(false);
     }
   };
-
-  const batchPercent =
-    batchStatus && batchStatus.progress.total > 0
-      ? Math.round(
-          ((batchStatus.progress.sent + batchStatus.progress.failed + batchStatus.progress.cancelled) /
-            batchStatus.progress.total) *
-            100,
-        )
-      : 0;
 
   const optionalInBulk = messageType === 'bulk' ? ` (${t('common.optional')})` : '';
   const mediaSourceFields = (
@@ -761,7 +969,7 @@ export function MessageTester() {
         <div className="error-banner" role="alert">
           <AlertCircle size={20} />
           <span className="error-banner-text">
-            {t('dashboard.loadError')}: {sessionsError.message}
+            {t('dashboard.loadError')}: {wordReadError(sessionsError.message, t)}
           </span>
         </div>
       )}
@@ -779,9 +987,13 @@ export function MessageTester() {
               {sessions.map(s => (
                 <option key={s.id} value={s.id}>
                   {s.name} ({s.phone || t('messageTester.sessionOptionPhoneNone')})
+                  {s.status !== 'ready' && ` · ${formatSessionStatus(t, s.status)}`}
                 </option>
               ))}
             </select>
+            <span className="hint error" role="status">
+              {sessionAway ? t('numberChecker.stopped.reason409') : ''}
+            </span>
           </div>
 
           {/* Bulk carries its own recipient list, so the single-recipient selector is hidden there. */}
@@ -803,20 +1015,22 @@ export function MessageTester() {
                   >
                     {t('messageTester.personal')}
                   </button>
-                  <button
-                    type="button"
-                    aria-pressed={recipientType === 'group'}
-                    className={recipientType === 'group' ? 'active' : ''}
-                    onClick={() => setRecipientType('group')}
-                    disabled={isGroupSending}
-                  >
-                    {t('messageTester.group')}
-                  </button>
+                  {canReadGroups && (
+                    <button
+                      type="button"
+                      aria-pressed={recipientType === 'group'}
+                      className={recipientType === 'group' ? 'active' : ''}
+                      onClick={() => setRecipientType('group')}
+                      disabled={isGroupSending}
+                    >
+                      {t('messageTester.group')}
+                    </button>
+                  )}
                 </div>
               </div>
 
               <div className="form-group">
-                {recipientType === 'group' ? (
+                {canReadGroups && recipientType === 'group' ? (
                   <>
                     <span className="group-label" id="group-picker-label">
                       {t('messageTester.selectGroup')}
@@ -826,7 +1040,7 @@ export function MessageTester() {
                       selectedIds={selectedGroups}
                       onChange={setSelectedGroups}
                       loading={loadingGroups}
-                      loadFailed={groupsFailed}
+                      loadFailed={groupsFailed || sessionAway}
                       limit={BULK_MAX_RECIPIENTS}
                       labelledBy="group-picker-label"
                       disabled={isGroupSending}
@@ -862,7 +1076,7 @@ export function MessageTester() {
                 {t('messageTester.messageType')}
               </span>
               <div className="toggle-group toggle-group-wrap" role="group" aria-labelledby="message-type-label">
-                {messageTypes.map(type => (
+                {availableMessageTypes.map(type => (
                   <button
                     key={type}
                     type="button"
@@ -897,7 +1111,7 @@ export function MessageTester() {
                   placeholder={t('messageTester.messagePlaceholder')}
                   rows={5}
                 />
-                {tooLongHint(content, MESSAGE_TEXT_MAX_LENGTH)}
+                {tooLongHint(content, MESSAGE_TEXT_MAX_LENGTH, placeholderHint)}
               </div>
             )}
 
@@ -921,7 +1135,7 @@ export function MessageTester() {
                           : t('messageTester.captionPlaceholder')
                       }
                     />
-                    {tooLongHint(content, mediaContentMax)}
+                    {tooLongHint(content, mediaContentMax, placeholderHint)}
                   </div>
                 )}
               </>
@@ -1071,7 +1285,7 @@ export function MessageTester() {
               </>
             )}
 
-            {messageType === 'forward' && (
+            {canReadMessages && messageType === 'forward' && (
               <>
                 <div className="form-group">
                   <label htmlFor="mt-17">
@@ -1151,8 +1365,41 @@ export function MessageTester() {
                   <span className="hint">
                     {t('messageTester.bulkRecipientsHint')} ·{' '}
                     {t('messageTester.bulkRecipientsCount', { count: bulkRecipientList.length })}
+                    {linesLeftOut > 0 && (
+                      <>
+                        {' · '}
+                        <span className="lines-left-out">
+                          {t('messageTester.bulkLinesLeftOut', { count: linesLeftOut })}
+                        </span>
+                      </>
+                    )}
                   </span>
                 </div>
+                {canUseTemplates && (
+                  <div className="form-group">
+                    <label htmlFor="mt-19">
+                      {t('messageTester.bulkTemplate')} ({t('common.optional')})
+                    </label>
+                    <select
+                      id="mt-19"
+                      value={untouchedTemplate?.id ?? ''}
+                      onChange={e => insertTemplate(e.target.value)}
+                    >
+                      <option value="">
+                        {templates.length > 0
+                          ? t('messageTester.bulkTemplateChoose')
+                          : templatesQuery.isLoading
+                            ? t('common.loading')
+                            : t(templatesQuery.isError ? 'templates.empty.loadErrorTitle' : 'templates.empty.title')}
+                      </option>
+                      {templates.map(template => (
+                        <option key={template.id} value={template.id}>
+                          {template.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
                 <div className="form-group">
                   <label htmlFor="mt-12">{t('messageTester.messageContent')}</label>
                   <textarea
@@ -1172,7 +1419,7 @@ export function MessageTester() {
                           })
                         : bulkTextTooLong
                           ? t('common.fieldTooLong', { max: MESSAGE_TEXT_MAX_LENGTH, count: captionLength(content) })
-                          : ''}
+                          : placeholderHint}
                   </span>
                 </div>
                 {mediaSourceFields}
@@ -1219,22 +1466,56 @@ export function MessageTester() {
                   />
                   <span className="hint">{t('messageTester.bulkDelayHint')}</span>
                 </div>
+                <div className="form-group">
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      checked={bulkRandomizeDelay}
+                      onChange={e => setBulkRandomizeDelay(e.target.checked)}
+                    />
+                    {t('messageTester.bulkRandomizeDelay')}
+                  </label>
+                </div>
+                <div className="form-group">
+                  <label className="checkbox-label">
+                    <input
+                      type="checkbox"
+                      checked={bulkStopOnError}
+                      onChange={e => setBulkStopOnError(e.target.checked)}
+                    />
+                    {t('messageTester.bulkStopOnError')}
+                  </label>
+                </div>
               </>
             )}
           </fieldset>
 
-          <button className="send-btn" onClick={handleSend} disabled={isSendDisabled}>
+          <button
+            className="send-btn"
+            // A send can be answered before the second click of a double click comes.
+            onClick={event => {
+              if (event.detail < 2) handleSend();
+            }}
+            disabled={isSendDisabled}
+          >
             {isLoading ? <Loader2 className="animate-spin" size={18} /> : <Send size={18} />}
             {isLoading ? t('messageTester.sending') : canWrite ? t('messageTester.send') : t('messageTester.viewOnly')}
           </button>
           <div className="group-send-status">
-            <span role="status">{groupSendProgress ? t('messageTester.sendingProgress', groupSendProgress) : ''}</span>
+            <span role="status">
+              {groupSendProgress
+                ? t('messageTester.sendingProgress', groupSendProgress)
+                : sameBatchRuns
+                  ? t('messageTester.sending')
+                  : ''}
+            </span>
             {isGroupSending && (
               <button
                 type="button"
                 className="batch-cancel-btn"
+                ref={groupCancelRef}
                 onClick={cancelGroupSend}
-                disabled={groupSendCancelling}
+                aria-disabled={groupSendCancelling}
               >
                 {groupSendCancelling ? t('messageTester.batch.cancelling') : t('common.cancel')}
               </button>
@@ -1243,15 +1524,24 @@ export function MessageTester() {
         </div>
 
         <div className="response-panel">
-          <h2 className="eyebrow">{t('messageTester.responseTitle')}</h2>
+          <h2 className="eyebrow" ref={responseTitleRef} tabIndex={-1}>
+            {t('messageTester.responseTitle')}
+          </h2>
 
-          {response ? (
+          {response && (
             <>
-              <div className={`response-status ${response.success ? 'success' : 'error'}`}>
+              <div
+                className={`response-status ${response.success ? 'success' : response.uncertain ? 'warning' : 'error'}`}
+              >
                 {response.success ? (
                   <>
                     <CheckCircle size={20} />
                     <span>{t('messageTester.successLabel')}</span>
+                  </>
+                ) : response.uncertain ? (
+                  <>
+                    <AlertCircle size={20} />
+                    <span>{t('messageTester.uncertainLabel')}</span>
                   </>
                 ) : (
                   <>
@@ -1266,6 +1556,12 @@ export function MessageTester() {
                 {response.status !== undefined && <code>HTTP {response.status}</code>}
               </div>
 
+              {response.uncertain && (
+                <div className="response-uncertain-note" role="alert">
+                  {t('messageTester.sendUncertain')}
+                </div>
+              )}
+
               <div className="response-details">
                 <div className="detail-row">
                   <span className="detail-label">{t('messageTester.response.timestamp')}</span>
@@ -1277,17 +1573,11 @@ export function MessageTester() {
                     <span className="detail-value mono">{response.messageId}</span>
                   </div>
                 )}
-                {response.batchId && (
-                  <div className="detail-row">
-                    <span className="detail-label">{t('messageTester.response.batchId')}</span>
-                    <span className="detail-value mono">{response.batchId}</span>
-                  </div>
-                )}
                 {response.error && (
                   <div className="detail-row">
                     <span className="detail-label">{t('messageTester.response.error')}</span>
                     <span className="detail-value" style={{ color: 'var(--error-text)' }}>
-                      {response.error}
+                      {wordReadError(response.error, t)}
                     </span>
                   </div>
                 )}
@@ -1308,7 +1598,7 @@ export function MessageTester() {
                     <ul className="detail-value">
                       {response.groups.failures.map(failure => (
                         <li key={failure.id}>
-                          <strong>{failure.name}</strong>: {failure.error}
+                          <strong>{failure.name}</strong>: {wordReadError(failure.error, t)}
                         </li>
                       ))}
                     </ul>
@@ -1330,47 +1620,30 @@ export function MessageTester() {
                   </div>
                 )}
               </div>
-
-              {response.batchId && batchStatus && response.batchId === batchStatus.batchId && (
-                <div className="batch-status">
-                  <div className="batch-status-row">
-                    <span className={`batch-badge ${batchStatus.status}`}>
-                      {t(`messageTester.batch.status.${batchStatus.status}`)}
-                    </span>
-                    {(batchStatus.status === 'pending' || batchStatus.status === 'processing') && (
-                      <button
-                        type="button"
-                        className="batch-cancel-btn"
-                        onClick={handleCancelBatch}
-                        disabled={batchCancelling}
-                      >
-                        {batchCancelling ? t('messageTester.batch.cancelling') : t('messageTester.batch.cancel')}
-                      </button>
-                    )}
-                  </div>
-                  <div className="batch-progress-bar">
-                    <div className="batch-progress-fill" style={{ width: `${batchPercent}%` }} />
-                  </div>
-                  <div className="batch-progress-line">
-                    {t('messageTester.batch.progress', {
-                      sent: batchStatus.progress.sent,
-                      failed: batchStatus.progress.failed,
-                      pending: batchStatus.progress.pending,
-                      total: batchStatus.progress.total,
-                    })}
-                  </div>
-                  {batchError && <div className="batch-error">{batchError}</div>}
-                </div>
-              )}
-
-              <div className="response-json">
-                <pre>{JSON.stringify(response, null, 2)}</pre>
-              </div>
             </>
-          ) : (
-            <div className="response-empty">
-              <p>{t('messageTester.responseEmpty')}</p>
+          )}
+
+          {batches.map(batch => (
+            <BatchPanel
+              key={batch.batchId}
+              batch={batch}
+              canRead={canReadMessages}
+              // The gateway allows a client 100 requests a minute, so several batches share the pace of one.
+              readEveryMs={2000 * batches.length}
+              onState={setBatchState}
+            />
+          ))}
+
+          {response ? (
+            <div className="response-json">
+              <pre>{JSON.stringify(response, null, 2)}</pre>
             </div>
+          ) : (
+            batches.length === 0 && (
+              <div className="response-empty">
+                <p>{t('messageTester.responseEmpty')}</p>
+              </div>
+            )
           )}
         </div>
       </div>

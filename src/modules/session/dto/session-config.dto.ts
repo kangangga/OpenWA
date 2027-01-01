@@ -1,9 +1,73 @@
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsInt, IsOptional, Max, Min } from 'class-validator';
-import { ToStrictBoolean, ToStrictNumber } from '../../../common/utils/strict-boolean';
+import { ApiExtraModels, ApiProperty, ApiPropertyOptional, getSchemaPath } from '@nestjs/swagger';
+import { Transform } from 'class-transformer';
+import {
+  IsBoolean,
+  IsInt,
+  IsOptional,
+  Max,
+  Min,
+  Validate,
+  ValidatorConstraint,
+  type ValidationArguments,
+  type ValidatorConstraintInterface,
+} from 'class-validator';
+import {
+  ToStrictBoolean,
+  ToStrictNumber,
+  coerceStrictBoolean,
+  coerceStrictNumber,
+} from '../../../common/utils/strict-boolean';
+import { sessionQuietHoursError } from '../../../common/utils/quiet-hours';
+import { MAX_GAP_MS, MAX_HOURLY_CAP } from '../../message/send-pacing.config';
+
+/** A session's own quiet-hours window. Only the schema: the value is validated by SessionQuietHoursConstraint. */
+export class QuietHoursSettingDto {
+  @ApiProperty({
+    description: 'Local hour the window starts, inclusive (0-23)',
+    minimum: 0,
+    maximum: 23,
+    example: 22,
+    type: 'integer',
+  })
+  start!: number;
+
+  @ApiProperty({
+    description: 'Local hour the window ends, exclusive (0-23, not equal to start). A window may wrap midnight.',
+    minimum: 0,
+    maximum: 23,
+    example: 7,
+    type: 'integer',
+  })
+  end!: number;
+
+  @ApiPropertyOptional({
+    description: 'IANA time zone the hours are read in. Defaults to SEND_QUIET_HOURS_TZ, or UTC when that is unset.',
+    example: 'Asia/Riyadh',
+  })
+  timeZone?: string;
+}
 
 /**
- * The three keys the session service actually reads out of the opaque `config` column. Anything
+ * Validates `quietHours` as one property rather than through @ValidateNested, because the value is a
+ * union (`false` or an object) and because configErrors() on the create route reads only top-level
+ * constraints: a nested error would otherwise never reach the 400.
+ */
+@ValidatorConstraint({ name: 'isSessionQuietHours', async: false })
+export class SessionQuietHoursConstraint implements ValidatorConstraintInterface {
+  validate(value: unknown): boolean {
+    return sessionQuietHoursError(value) === null;
+  }
+  defaultMessage(args: ValidationArguments): string {
+    return sessionQuietHoursError(args.value) ?? 'quietHours is invalid';
+  }
+}
+
+const QUIET_HOURS_SCHEMA = {
+  oneOf: [{ $ref: getSchemaPath(QuietHoursSettingDto) }, { type: 'boolean', enum: [false] }],
+};
+
+/**
+ * The keys the session service actually reads out of the opaque `config` column. Anything
  * else stored there is ignored (see docs/05-database-design.md), so this DTO is the whole tunable
  * surface rather than a subset of it.
  *
@@ -15,6 +79,7 @@ import { ToStrictBoolean, ToStrictNumber } from '../../../common/utils/strict-bo
  * silent clamp into a 400 that names the real range — the clamp still runs at use time and remains
  * the authority for rows written before this endpoint existed.
  */
+@ApiExtraModels(QuietHoursSettingDto)
 export class UpdateSessionConfigDto {
   @ApiPropertyOptional({
     description:
@@ -46,7 +111,7 @@ export class UpdateSessionConfigDto {
     nullable: true,
     // Without an explicit type the union publishes as `type: object`, and JSON Schema ignores
     // minimum/maximum on a non-numeric type — so the range above would be inert as well as wrong.
-    type: Number,
+    type: 'integer',
   })
   @ToStrictNumber()
   @IsOptional()
@@ -64,7 +129,7 @@ export class UpdateSessionConfigDto {
     maximum: 300000,
     example: 5000,
     nullable: true,
-    type: Number,
+    type: 'integer',
   })
   @ToStrictNumber()
   @IsOptional()
@@ -72,17 +137,87 @@ export class UpdateSessionConfigDto {
   @Min(1000)
   @Max(300000)
   reconnectBaseDelay?: number | null;
+
+  @ApiPropertyOptional({
+    description:
+      'Link preview for a send-text or send-template that sets neither `linkPreview` nor ' +
+      '`customLinkPreview`; a value in the request always wins. `false` sends without a preview on ' +
+      'both engines. `true` asks for one: on whatsapp-web.js that is already the default, on Baileys it ' +
+      'makes the gateway fetch the page before every such send. Send `null` to go back to the ' +
+      "engine's default. Takes effect from the next send, and the session is not restarted.",
+    example: false,
+    nullable: true,
+    type: Boolean,
+  })
+  @ToStrictBoolean()
+  @IsOptional()
+  @IsBoolean()
+  linkPreview?: boolean | null;
+
+  @ApiPropertyOptional({
+    description:
+      'Quiet hours of this session: every send is refused with `429 SEND_PACING_LIMITED` while the local time is ' +
+      'inside the window, and `retryAfterSeconds` counts to its end. An object sets a window of its own, `false` ' +
+      'turns quiet hours off for this session even when `SEND_QUIET_HOURS` sets them, and `null` goes back to ' +
+      '`SEND_QUIET_HOURS`. Takes effect from the next send, and the session is not restarted.',
+    nullable: true,
+    ...QUIET_HOURS_SCHEMA,
+  })
+  @IsOptional()
+  @Validate(SessionQuietHoursConstraint)
+  quietHours?: QuietHoursSettingDto | false | null;
+
+  @ApiPropertyOptional({
+    description:
+      'Minimum gap between two sends of this session, in milliseconds. A send that follows the previous one ' +
+      'sooner is refused at once with `429 SEND_PACING_LIMITED`, and `retryAfterSeconds` counts the rest of the ' +
+      'gap; a bulk batch waits for it instead. `0` (or `false`) means no gap for this session even when ' +
+      '`SEND_PACING_MIN_GAP_MS` sets one, and `null` goes back to `SEND_PACING_MIN_GAP_MS`. Takes effect from the ' +
+      'next send, and the session is not restarted.',
+    minimum: 0,
+    maximum: MAX_GAP_MS,
+    example: 3000,
+    nullable: true,
+    type: 'integer',
+  })
+  // `false` turns the setting off, as it does on the other keys; it is stored and reported as 0.
+  @Transform(params => (coerceStrictBoolean(params) === false ? 0 : coerceStrictNumber(params)))
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(MAX_GAP_MS)
+  minGapMs?: number | null;
+
+  @ApiPropertyOptional({
+    description:
+      'The most sends of this session in any 60 minutes. One more is refused at once with `429 SEND_PACING_LIMITED`, ' +
+      'and `retryAfterSeconds` counts until the next one may go; a bulk batch waits for its turn instead. `0` (or ' +
+      '`false`) means no hourly cap for this session even when `SEND_PACING_MAX_PER_HOUR` sets one, and `null` goes ' +
+      'back to `SEND_PACING_MAX_PER_HOUR`. Takes effect from the next send, and the session is not restarted.',
+    minimum: 0,
+    maximum: MAX_HOURLY_CAP,
+    example: 60,
+    nullable: true,
+    type: 'integer',
+  })
+  @Transform(params => (coerceStrictBoolean(params) === false ? 0 : coerceStrictNumber(params)))
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(MAX_HOURLY_CAP)
+  maxPerHour?: number | null;
 }
 
 /**
  * The effective configuration, not the stored blob. `config` is deliberately stripped from
  * SessionResponseDto because it is an opaque column an operator may have put anything into
  * (alongside the credential-bearing proxyUrl) — echoing it back would leak that. Reporting only
- * the three recognised keys keeps that guarantee while still letting a caller confirm what landed.
+ * the seven recognised keys keeps that guarantee while still letting a caller confirm what landed.
  *
  * Values are resolved through resolveReconnectConfig, so what is reported is what the engine will
  * actually do, including for legacy rows whose stored values fall outside the accepted range.
  */
+@ApiExtraModels(QuietHoursSettingDto)
 export class SessionConfigResponseDto {
   @ApiProperty({ description: 'Whether incoming calls are auto-rejected (Baileys engine only)', example: false })
   autoRejectCalls!: boolean;
@@ -102,4 +237,42 @@ export class SessionConfigResponseDto {
     example: 5000,
   })
   reconnectBaseDelay!: number;
+
+  @ApiProperty({
+    description:
+      "Link preview default of a `send-text` or `send-template` that sets none; `null` means the engine's own default " +
+      '(a preview on whatsapp-web.js, none on Baileys)',
+    example: false,
+    nullable: true,
+    type: Boolean,
+  })
+  linkPreview!: boolean | null;
+
+  @ApiProperty({
+    description:
+      "This session's own quiet hours: a window, `false` for none, or `null` when it follows `SEND_QUIET_HOURS`",
+    nullable: true,
+    ...QUIET_HOURS_SCHEMA,
+  })
+  quietHours!: QuietHoursSettingDto | false | null;
+
+  @ApiProperty({
+    description:
+      "This session's own minimum gap between two sends, in milliseconds: `0` for none, or `null` when it follows " +
+      '`SEND_PACING_MIN_GAP_MS`',
+    example: 3000,
+    nullable: true,
+    type: 'integer',
+  })
+  minGapMs!: number | null;
+
+  @ApiProperty({
+    description:
+      "This session's own hourly cap, the most sends in any 60 minutes: `0` for none, or `null` when it follows " +
+      '`SEND_PACING_MAX_PER_HOUR`',
+    example: 60,
+    nullable: true,
+    type: 'integer',
+  })
+  maxPerHour!: number | null;
 }

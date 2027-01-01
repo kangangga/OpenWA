@@ -1,9 +1,20 @@
-import { memo, useCallback, useRef, useState, type ReactNode } from 'react';
+import {
+  memo,
+  useCallback,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+  type UIEvent,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertCircle,
   Archive,
   ArrowLeft,
+  Bell,
   BellOff,
   Pin,
   CircleDashed,
@@ -17,15 +28,22 @@ import {
 } from 'lucide-react';
 import type { UseQueryResult } from '@tanstack/react-query';
 import type { Channel, Chat, ContactStatusGroup, Session } from '../../services/api';
-import { useRole } from '../../hooks/useRole';
+import { useDeniedPermissions, useRole } from '../../hooks/useRole';
 import { CHAT_LIST_FILTERS, type ChatListFilter } from '../../utils/chatFilters';
-import { chatTitle } from '../../utils/formatPhone';
+import { chatTitle, savedChatName } from '../../utils/formatPhone';
+import { onTabListKeyDown } from '../../utils/tabKeys';
+import { contactSnippet, isVCardBody } from '../../utils/vcard';
 import ChatAvatar from './ChatAvatar';
 import SessionPicker from './SessionPicker';
 import ChatRowMenu from './ChatRowMenu';
 import type { ChatRowActions } from './chatActionItems';
 
 export type ChatsTab = 'chats' | 'channels' | 'status';
+
+// Uniform-row windowing kicks in above 40 rows so small lists render directly without scroll-container math.
+const CHAT_LIST_VIRTUALIZE_THRESHOLD = 40;
+const CHAT_ROW_HEIGHT_PX = 72;
+const CHAT_LIST_OVERSCAN = 6;
 
 interface ChatSidebarProps {
   /** The ready sessions the page can open. */
@@ -42,10 +60,14 @@ interface ChatSidebarProps {
   formatChatTime: (timestamp?: number) => string;
   /** The full-text message search, or null when this key may not search. Shown behind a header toggle. */
   messageSearch?: ReactNode;
+  /** New-message alerts (a tone and a browser notification), turned on and off from the header. */
+  messageAlerts?: { enabled: boolean; onToggle: () => void };
   /** Opens the new-chat panel; absent for a key that cannot write. */
   onNewChat?: () => void;
   /** The new-chat panel, rendered in place of the lists while it is open. */
   newChatPanel?: ReactNode;
+  /** Imperative hook letting the page reveal and focus a virtualized chat row when a room closes. */
+  revealChatRowRef?: RefObject<((chatId: string) => boolean) | null>;
   chatsTab: {
     loading: boolean;
     /** Set when the filter in use cannot be decided because the address book could not be read. */
@@ -55,7 +77,10 @@ interface ChatSidebarProps {
     onFilterChange: (filter: ChatListFilter) => void;
     activeChatId?: string;
     pictures?: Record<string, string | null>;
-    onSelectChat: (chat: Chat) => void;
+    /** Parked composer text by chat id (current session). Shown on rows that are not open. */
+    drafts?: Record<string, string>;
+    /** `byPointer` says the row was clicked with a mouse, a pen or a finger, where a key leaves it unset. */
+    onSelectChat: (chat: Chat, byPointer?: boolean) => void;
     /** The actions behind the chevron on a group or 1:1 row. */
     rowActions?: ChatRowActions;
     /** The archive: how many chats it holds, whether the list shows it, and the switch between the two. */
@@ -71,7 +96,10 @@ interface ChatSidebarProps {
   };
   statusTab: {
     loading: boolean;
+    /** Set when no statuses could be read. */
     error: boolean;
+    /** Set when the statuses on screen could not be read again. */
+    stale?: boolean;
     groups: ContactStatusGroup[];
     activeContactId: string | null;
     onSelectContact: (contactId: string) => void;
@@ -85,7 +113,9 @@ interface ChatListRowProps {
   formatChatTime: (timestamp?: number) => string;
   /** The day the list was drawn on (Date.toDateString), which decides Today and Yesterday in the time. */
   today: string;
-  onSelectChat: (chat: Chat) => void;
+  /** Unsent composer text parked for this chat. The row of the open chat does not show it. */
+  draft?: string;
+  onSelectChat: (chat: Chat, byPointer?: boolean) => void;
   rowActions?: ChatRowActions;
   menuOpen: boolean;
   onMenuOpenChange: (chatId: string, open: boolean) => void;
@@ -102,6 +132,7 @@ const ChatListRow = memo(
     active,
     pictureUrl,
     formatChatTime,
+    draft,
     onSelectChat,
     rowActions,
     menuOpen,
@@ -109,14 +140,29 @@ const ChatListRow = memo(
   }: ChatListRowProps) {
     const { t } = useTranslation();
     const onOpenChange = useCallback((open: boolean) => onMenuOpenChange(chat.id, open), [onMenuOpenChange, chat.id]);
-    const snippet = chat.lastMessage || '';
+    // Contact shares store the raw vCard in lastMessage; show name/phone (or a label) instead.
+    const lastSnippet =
+      chat.lastMessageType === 'contact' || isVCardBody(chat.lastMessage)
+        ? contactSnippet(chat.lastMessage, `👤 ${t('chats.media.contact')}`)
+        : chat.lastMessage || '';
+    // Text that is only whitespace is nothing to send, so it is no draft to show either.
+    const showDraft = Boolean(draft?.trim()) && !active;
+    const snippetTitle = showDraft ? draft : lastSnippet;
     const card = (
       <div
         role="button"
         tabIndex={0}
+        data-chat-id={chat.id}
         aria-current={active ? 'true' : undefined}
         className={`chat-item-card ${active ? 'active' : ''} ${chat.unreadCount !== 0 ? 'unread' : ''}`}
-        onClick={() => onSelectChat(chat)}
+        // A double click's second press would move focus from the message field back to the row, and its click opens
+        // nothing, so nothing would return it: that press is refused.
+        onMouseDown={e => {
+          if (e.detail > 1) e.preventDefault();
+        }}
+        // A click made with a pointer has a count. One with no press behind it (assistive technology, a script) has
+        // none and, like Enter and Space below, leaves focus on the row.
+        onClick={e => onSelectChat(chat, e.detail > 0)}
         onKeyDown={e => {
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
@@ -128,7 +174,8 @@ const ChatListRow = memo(
 
         <div className="chat-item-info">
           <div className="chat-item-top">
-            <span className="chat-item-name" title={chat.name || chat.id}>
+            {/* The tooltip adds what the text does not say: the id of a chat with no name of its own. */}
+            <span className="chat-item-name" title={savedChatName(chat) ? chatTitle(chat) : chat.id}>
               {chatTitle(chat)}
             </span>
             {chat.kind !== 'individual' && chat.kind !== 'unknown' && (
@@ -141,9 +188,15 @@ const ChatListRow = memo(
           </div>
           <div className="chat-item-bottom">
             {/* An empty snippet with a timestamp is a message with no text (a voice note, a sticker,
-                an uncaptioned photo), not an empty chat. */}
-            <span className="chat-item-snippet" title={snippet}>
-              {snippet || (!chat.timestamp && <span className="no-message">{t('chats.noMessageYet')}</span>)}
+                an uncaptioned photo), not an empty chat. A parked draft replaces the last-message
+                preview until the room is open again. Its label stands beside the snippet, not in it:
+                inside, the label's first letter would set the direction of the whole line, and a draft
+                written the other way round would lose its start to the ellipsis. */}
+            {showDraft && <span className="chat-item-draft-label">{t('chats.draftLabel')}</span>}
+            <span className="chat-item-snippet" title={snippetTitle || undefined}>
+              {showDraft
+                ? draft
+                : lastSnippet || (!chat.timestamp && <span className="no-message">{t('chats.noMessageYet')}</span>)}
             </span>
             {(chat.muted || chat.pinned) && (
               <span className="chat-item-flags">
@@ -188,6 +241,7 @@ const ChatListRow = memo(
     a.pictureUrl === b.pictureUrl &&
     a.formatChatTime === b.formatChatTime &&
     a.today === b.today &&
+    a.draft === b.draft &&
     a.onSelectChat === b.onSelectChat &&
     a.menuOpen === b.menuOpen &&
     a.onMenuOpenChange === b.onMenuOpenChange &&
@@ -209,8 +263,10 @@ function ChatSidebar({
   onComposeStatus,
   formatChatTime,
   messageSearch,
+  messageAlerts,
   onNewChat,
   newChatPanel,
+  revealChatRowRef,
   chatsTab,
   channelsTab,
   statusTab,
@@ -218,8 +274,165 @@ function ChatSidebar({
   const { t } = useTranslation();
   // Posting a status needs an operator key; a read-only key would only reach a 403.
   const { canWrite, scoped } = useRole();
+  // A tab whose list the key may not read (channels:read, status:read) is not offered unless the key may still post
+  // statuses (status:send on Status), nor is the Unknown filter, which the address book decides (contacts:read).
+  const deniedPermissions = useDeniedPermissions();
+  const tabs = (['chats', 'channels', 'status'] as const).filter(
+    tab =>
+      tab === 'chats' ||
+      !deniedPermissions.includes(`${tab}:read`) ||
+      (tab === 'status' && canWrite && !deniedPermissions.includes('status:send')),
+  );
+  const filters = deniedPermissions.includes('contacts:read')
+    ? CHAT_LIST_FILTERS.filter(filter => filter !== 'unknown')
+    : CHAT_LIST_FILTERS;
   const [showMessageSearch, setShowMessageSearch] = useState(false);
   const searchRef = useRef<HTMLInputElement | null>(null);
+
+  const chatsListRef = useRef<HTMLDivElement | null>(null);
+  const [scrollWindow, setScrollWindow] = useState<{ scrollTop: number; viewportHeight: number }>({
+    scrollTop: 0,
+    viewportHeight: 0,
+  });
+  const [rowHeight, setRowHeight] = useState<number>(CHAT_ROW_HEIGHT_PX);
+  const showChatsList = !newChatPanel && activeTab === 'chats';
+  const scrollResetKey = `${showChatsList ? 1 : 0}:${selectedSessionId}:${searchQuery}:${chatsTab.filter}:${chatsTab.archive?.showing ? 1 : 0}`;
+  const [prevScrollResetKey, setPrevScrollResetKey] = useState(scrollResetKey);
+  if (prevScrollResetKey !== scrollResetKey) {
+    setPrevScrollResetKey(scrollResetKey);
+    if (scrollWindow.scrollTop !== 0) {
+      setScrollWindow(prev => (prev.scrollTop === 0 ? prev : { ...prev, scrollTop: 0 }));
+    }
+  }
+  const totalChats = chatsTab.chats.length;
+  const hasChatRows = showChatsList && !chatsTab.loading && !chatsTab.filterError && totalChats > 0;
+  const pendingFocusChatIdRef = useRef<string | null>(null);
+  const [pendingFocusSeq, setPendingFocusSeq] = useState(0);
+
+  useLayoutEffect(() => {
+    const el = chatsListRef.current;
+    if (el && el.scrollTop !== 0) el.scrollTop = 0;
+  }, [scrollResetKey]);
+
+  useLayoutEffect(() => {
+    const el = chatsListRef.current;
+    if (!el || !showChatsList) return;
+    const syncLayout = () => {
+      const nextHeight = el.clientHeight;
+      // Preserving the last positive viewport height across display:none collapse (such as opening
+      // a chat on narrow screens) avoids de-virtualizing and mounting the entire list off-screen.
+      if (nextHeight <= 0) return;
+      const nextTop = el.scrollTop;
+      setScrollWindow(prev =>
+        prev.viewportHeight === nextHeight && prev.scrollTop === nextTop
+          ? prev
+          : { scrollTop: nextTop, viewportHeight: nextHeight },
+      );
+      const firstRow = el.querySelector<HTMLElement>('.chat-item-wrap, .chat-item-card');
+      const measured = firstRow ? Math.round(firstRow.getBoundingClientRect().height) : 0;
+      if (measured > 0) {
+        setRowHeight(prev => (prev === measured ? prev : measured));
+      }
+    };
+    syncLayout();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncLayout);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [showChatsList, hasChatRows]);
+
+  useImperativeHandle(
+    revealChatRowRef,
+    () => (chatId: string) => {
+      if (!showChatsList || chatsTab.loading || chatsTab.filterError) return false;
+      const index = chatsTab.chats.findIndex(chat => chat.id === chatId);
+      if (index === -1) return false;
+      const el = chatsListRef.current;
+      const viewport = el && el.clientHeight > 0 ? el.clientHeight : scrollWindow.viewportHeight;
+      if (viewport <= 0) return false;
+      const maxScrollTop = Math.max(0, totalChats * rowHeight - viewport);
+      const rowTop = index * rowHeight;
+      const rowBottom = rowTop + rowHeight;
+      const currentTop = el && el.clientHeight > 0 ? el.scrollTop : scrollWindow.scrollTop;
+      let nextTop = currentTop;
+      if (rowTop < currentTop) nextTop = rowTop;
+      else if (rowBottom > currentTop + viewport) nextTop = rowBottom - viewport;
+      nextTop = Math.min(Math.max(0, nextTop), maxScrollTop);
+      if (el) el.scrollTop = nextTop;
+      setScrollWindow(prev =>
+        prev.scrollTop === nextTop && prev.viewportHeight === viewport
+          ? prev
+          : { scrollTop: nextTop, viewportHeight: viewport },
+      );
+      pendingFocusChatIdRef.current = chatId;
+      setPendingFocusSeq(seq => seq + 1);
+      return true;
+    },
+    [
+      showChatsList,
+      chatsTab.loading,
+      chatsTab.filterError,
+      chatsTab.chats,
+      totalChats,
+      rowHeight,
+      scrollWindow.viewportHeight,
+      scrollWindow.scrollTop,
+    ],
+  );
+
+  useLayoutEffect(() => {
+    const chatId = pendingFocusChatIdRef.current;
+    if (!chatId) return;
+    pendingFocusChatIdRef.current = null;
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    const el = chatsListRef.current;
+    const target = Array.from(el?.querySelectorAll<HTMLElement>('[data-chat-id]') ?? []).find(
+      row => row.dataset.chatId === chatId,
+    );
+    if (target) {
+      const listRect = el?.getBoundingClientRect();
+      const rowRect = target.getBoundingClientRect();
+      const visible = !listRect || (rowRect.top >= listRect.top && rowRect.bottom <= listRect.bottom);
+      if (!visible) target.scrollIntoView({ block: 'nearest' });
+      target.focus({ preventScroll: visible });
+    } else {
+      searchRef.current?.focus({ preventScroll: true });
+    }
+  }, [pendingFocusSeq]);
+
+  const onChatsListScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const nextTop = el.scrollTop;
+    const nextHeight = el.clientHeight;
+    setScrollWindow(prev => {
+      const viewportHeight = nextHeight > 0 ? nextHeight : prev.viewportHeight;
+      return prev.scrollTop === nextTop && prev.viewportHeight === viewportHeight
+        ? prev
+        : { scrollTop: nextTop, viewportHeight };
+    });
+  }, []);
+
+  const virtualized =
+    !chatsTab.loading &&
+    !chatsTab.filterError &&
+    totalChats > CHAT_LIST_VIRTUALIZE_THRESHOLD &&
+    scrollWindow.viewportHeight > 0;
+  let visibleChats = chatsTab.chats;
+  let topSpacerHeight = 0;
+  let bottomSpacerHeight = 0;
+  if (virtualized) {
+    const viewport = scrollWindow.viewportHeight;
+    const maxScrollTop = Math.max(0, totalChats * rowHeight - viewport);
+    const clampedTop = Math.min(Math.max(0, scrollWindow.scrollTop), maxScrollTop);
+    const firstVisible = Math.floor(clampedTop / rowHeight);
+    const visibleCount = Math.ceil(viewport / rowHeight);
+    const startIndex = Math.max(0, firstVisible - CHAT_LIST_OVERSCAN);
+    const endIndex = Math.min(totalChats, firstVisible + visibleCount + CHAT_LIST_OVERSCAN);
+    visibleChats = chatsTab.chats.slice(startIndex, endIndex);
+    topSpacerHeight = startIndex * rowHeight;
+    bottomSpacerHeight = Math.max(0, (totalChats - endIndex) * rowHeight);
+  }
 
   // The one row whose menu is open (opening another closes it), drawn again as the page's actions change.
   const [menuChatId, setMenuChatId] = useState<string | null>(null);
@@ -227,8 +440,16 @@ function ChatSidebar({
     (chatId: string, open: boolean) => setMenuChatId(current => (open ? chatId : current === chatId ? null : current)),
     [],
   );
+  // Clear an open row menu when its chat leaves the rendered window so scrolling back does not reopen it.
+  if (menuChatId !== null && !visibleChats.some(chat => chat.id === menuChatId)) {
+    setMenuChatId(null);
+  }
   // Read on every render of the list, so the rows' Today and Yesterday move on with the first render of a new day.
   const today = new Date().toDateString();
+  const channelsStale = Boolean(channelsTab.query.error && channelsTab.query.data?.length);
+  const staleReason =
+    (activeTab === 'channels' && channelsStale && t('dashboard.loadError')) ||
+    (activeTab === 'status' && statusTab.stale && t('chats.status.loadError'));
 
   if (newChatPanel) {
     return <aside className="chats-sidebar">{newChatPanel}</aside>;
@@ -259,10 +480,23 @@ function ChatSidebar({
               <TextSearch size={22} />
             </button>
           )}
+          {messageAlerts && (
+            <button
+              type="button"
+              className={`icon-btn ${messageAlerts.enabled ? 'active' : ''}`}
+              onClick={messageAlerts.onToggle}
+              title={t('chats.alerts.toggle')}
+              aria-label={t('chats.alerts.toggle')}
+              aria-pressed={messageAlerts.enabled}
+            >
+              {messageAlerts.enabled ? <Bell size={22} /> : <BellOff size={22} />}
+            </button>
+          )}
           {onNewChat && (
             <button
               type="button"
               className="icon-btn"
+              data-new-chat
               onClick={onNewChat}
               title={t('chats.newChat.title')}
               aria-label={t('chats.newChat.title')}
@@ -278,13 +512,14 @@ function ChatSidebar({
 
       <div className="sidebar-header-box">
         {/* Chats / Channels / Status tabs */}
-        <div className="chats-tabs" role="tablist">
-          {(['chats', 'channels', 'status'] as const).map(tab => (
+        <div className="chats-tabs" role="tablist" onKeyDown={onTabListKeyDown}>
+          {tabs.map(tab => (
             <button
               key={tab}
               type="button"
               role="tab"
               aria-selected={activeTab === tab}
+              tabIndex={activeTab === tab ? 0 : -1}
               className={`chats-tab ${activeTab === tab ? 'active' : ''}`}
               onClick={() => onSwitchTab(tab)}
             >
@@ -320,8 +555,8 @@ function ChatSidebar({
           )}
         </div>
 
-        {/* Compose a new status — only meaningful on the Status tab. */}
-        {activeTab === 'status' && canWrite && (
+        {/* Compose a new status - only meaningful on the Status tab when status:send is allowed. */}
+        {activeTab === 'status' && canWrite && !deniedPermissions.includes('status:send') && (
           <button type="button" className="btn-primary status-compose-trigger" onClick={onComposeStatus}>
             <Plus size={16} />
             {t('chats.status.compose')}
@@ -332,7 +567,7 @@ function ChatSidebar({
       {/* Quick filters over the chat list. Toggle buttons, not tabs: the tab bar above already is one. */}
       {activeTab === 'chats' && (
         <div className="chat-filters" role="group" aria-label={t('chats.filters.label')}>
-          {CHAT_LIST_FILTERS.map(filter => (
+          {filters.map(filter => (
             <button
               key={filter}
               type="button"
@@ -348,7 +583,7 @@ function ChatSidebar({
 
       {/* Chat list */}
       {activeTab === 'chats' && (
-        <div className="chats-list">
+        <div className="chats-list" ref={chatsListRef} onScroll={onChatsListScroll}>
           {/* The archive's entry heads the list, and its view says where it is and leads back. */}
           {!chatsTab.loading && chatsTab.archive && (chatsTab.archive.showing || chatsTab.archive.count > 0) && (
             <button type="button" className="chat-archive-entry" onClick={chatsTab.archive.onToggle}>
@@ -393,21 +628,46 @@ function ChatSidebar({
               </span>
             </div>
           ) : (
-            chatsTab.chats.map(chat => (
-              <ChatListRow
-                key={chat.id}
-                chat={chat}
-                active={chatsTab.activeChatId === chat.id}
-                pictureUrl={chatsTab.pictures?.[chat.id]}
-                formatChatTime={formatChatTime}
-                today={today}
-                onSelectChat={chatsTab.onSelectChat}
-                rowActions={chatsTab.rowActions}
-                menuOpen={menuChatId === chat.id}
-                onMenuOpenChange={onMenuOpenChange}
-              />
-            ))
+            <>
+              {topSpacerHeight > 0 && (
+                <div
+                  className="chats-list-spacer-top"
+                  aria-hidden="true"
+                  style={{ height: `${topSpacerHeight}px`, flexShrink: 0 }}
+                />
+              )}
+              {visibleChats.map(chat => (
+                <ChatListRow
+                  key={chat.id}
+                  chat={chat}
+                  active={chatsTab.activeChatId === chat.id}
+                  pictureUrl={chatsTab.pictures?.[chat.id]}
+                  formatChatTime={formatChatTime}
+                  today={today}
+                  draft={chatsTab.drafts?.[chat.id]}
+                  onSelectChat={chatsTab.onSelectChat}
+                  rowActions={chatsTab.rowActions}
+                  menuOpen={menuChatId === chat.id}
+                  onMenuOpenChange={onMenuOpenChange}
+                />
+              ))}
+              {bottomSpacerHeight > 0 && (
+                <div
+                  className="chats-list-spacer-bottom"
+                  aria-hidden="true"
+                  style={{ height: `${bottomSpacerHeight}px`, flexShrink: 0 }}
+                />
+              )}
+            </>
           )}
+        </div>
+      )}
+
+      {/* A failed refetch keeps the channels or statuses on screen, which can be out of date. */}
+      {staleReason && (
+        <div className="error-banner" role="alert">
+          <AlertCircle size={20} />
+          <span className="error-banner-text">{staleReason}</span>
         </div>
       )}
 
@@ -428,7 +688,7 @@ function ChatSidebar({
             <div className="chats-list-loading">
               <Loader2 className="animate-spin" size={24} />
             </div>
-          ) : channelsTab.query.error ? (
+          ) : channelsTab.query.error && !channelsTab.query.data?.length ? (
             <div className="chats-list-empty">
               <AlertCircle size={24} className="text-warn" />
               <span>{t('chats.channels.notReady')}</span>
@@ -448,6 +708,7 @@ function ChatSidebar({
                 key={ch.id}
                 role="button"
                 tabIndex={0}
+                data-chat-id={ch.id}
                 aria-current={channelsTab.activeChannelId === ch.id ? 'true' : undefined}
                 className={`chat-item-card ${channelsTab.activeChannelId === ch.id ? 'active' : ''}`}
                 onClick={() => channelsTab.onSelectChannel(ch)}
@@ -483,7 +744,11 @@ function ChatSidebar({
           both engines now have status content. */}
       {activeTab === 'status' && (
         <div className="chats-list">
-          {statusTab.loading ? (
+          {deniedPermissions.includes('status:read') ? (
+            <div className="chats-list-empty">
+              <span>{t('chats.status.readBlocked')}</span>
+            </div>
+          ) : statusTab.loading ? (
             <div className="chats-list-loading">
               <Loader2 className="animate-spin" size={24} />
             </div>
@@ -494,7 +759,8 @@ function ChatSidebar({
             </div>
           ) : statusTab.groups.length === 0 ? (
             <div className="chats-list-empty">
-              <span>{t('chats.status.empty')}</span>
+              {/* A search that matches none says nothing about the statuses there are. */}
+              <span>{t(searchQuery ? 'chats.empty' : 'chats.status.empty')}</span>
             </div>
           ) : (
             statusTab.groups.map(group => (
@@ -502,6 +768,7 @@ function ChatSidebar({
                 key={group.contact.id}
                 role="button"
                 tabIndex={0}
+                data-chat-id={group.contact.id}
                 aria-current={statusTab.activeContactId === group.contact.id ? 'true' : undefined}
                 className={`chat-item-card ${statusTab.activeContactId === group.contact.id ? 'active' : ''}`}
                 onClick={() => statusTab.onSelectContact(group.contact.id)}

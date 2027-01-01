@@ -1,7 +1,7 @@
 import { Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
-import { In, IsNull, LessThan, MoreThan, Not, Repository } from 'typeorm';
+import { In, MoreThan, Repository } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { StatusUpdate } from './entities/status-update.entity';
 import type { IncomingStatus } from './incoming-status';
@@ -11,9 +11,11 @@ import { sweepOrphanedFiles } from '../../common/storage/orphan-sweep';
 import { startGuardedInterval } from '../../common/utils/guarded-interval';
 import { extFromMimetype } from '../../common/media/mime-ext';
 import { isUniqueViolation } from '../../common/utils/db-errors';
+import { writeUnlessRestoring } from '../../database/postgres-restore-lock';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
-import { parseWaId, userPart } from '../../engine/identity/wa-id';
+import { resolveJidCandidates } from '../../engine/identity/jid-candidates';
 import { createLogger } from '../../common/services/logger.service';
+import { SHUTDOWN_MAINTENANCE_WAIT_MS } from '../../common/services/shutdown-budget';
 import { captureSessionWrites, SessionWriteScope } from '../../common/utils/session-write-scope';
 
 /** A status/story lives for 24h from posting, matching WhatsApp's own expiry. Exported for the
@@ -27,11 +29,13 @@ const PURGE_BATCH_SIZE = 500;
 /** Cap on batches per run, so one tick cannot monopolise the process draining a huge backlog;
  *  whatever is left is picked up by the next scheduled run. */
 const PURGE_MAX_BATCHES_PER_RUN = 200;
+/** Files the orphan sweep reconciles per reference lookup: bounds the keys it holds and each query's key list. */
+const SWEEP_CHUNK_SIZE = 500;
 /** Default per-file cap on persisted status media. Exported for the session service's seed, which
  * pre-gates history downloads at the same cap so over-cap blobs are never fetched. */
 export const DEFAULT_MEDIA_MAX_BYTES = 10 * 1024 * 1024;
 /** Default cadence of the orphaned-media reconciliation sweep (overridable via
- * STATUS_ORPHAN_SWEEP_INTERVAL_MS). Lighter-than-it-sounds: one streamed enumeration + one indexed query. */
+ * STATUS_ORPHAN_SWEEP_INTERVAL_MS). Lighter-than-it-sounds: one streamed enumeration + one indexed query per chunk. */
 const DEFAULT_ORPHAN_SWEEP_INTERVAL_MS = 60 * 60 * 1000;
 /** Default grace window before an unreferenced status media file is deleted (overridable via
  * STATUS_ORPHAN_GRACE_MS), so a file mid-ingest is never reaped. */
@@ -39,6 +43,9 @@ const DEFAULT_ORPHAN_GRACE_MS = 60 * 60 * 1000;
 
 /** Storage key prefix owned by the status store; the media bucket is shared with chat media. */
 const STATUS_MEDIA_PREFIX = 'statuses/';
+
+/** Upper bound on waiting for in-flight maintenance passes during shutdown. */
+const MAINTENANCE_SHUTDOWN_WAIT_MS = SHUTDOWN_MAINTENANCE_WAIT_MS;
 
 /**
  * Persists inbound status/story broadcasts (`StatusUpdate` rows) with a 24h TTL, storing any attached
@@ -51,10 +58,18 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger('StatusStoreService');
   /** Stops the TTL purge and the orphan sweep; set while the service is running. */
   private stopMaintenance: Array<() => void> = [];
+  /** Set on module destroy: the schedule stops, and maintenance already running stops at its next check. */
+  private stopping = false;
+  /** Active purge and orphan sweep runs, awaited (bounded) by onModuleDestroy. */
+  private readonly inFlightMaintenance = new Set<Promise<unknown>>();
   /** First sweep sighting (epoch ms) of each unreferenced status media file, for the grace window. */
   private readonly orphanFirstSeenAt = new Map<string, number>();
   /** Last row id the TTL purge walked past; the next run resumes after it. */
   private purgeCursor?: string;
+  /** Ingests whose row is not saved yet, by `${sessionId}:${waStatusId}`: the delete of the same story waits for them. */
+  private readonly unsaved = new Map<string, Promise<void>>();
+  /** Deletes of a story in progress, by the same key: an ingest that starts meanwhile sets `joined` on each of them. */
+  private readonly removals = new Map<string, Set<{ joined: boolean }>>();
 
   constructor(
     @InjectRepository(StatusUpdate, 'data')
@@ -85,9 +100,43 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
     ];
   }
 
-  onModuleDestroy(): void {
+  async onModuleDestroy(): Promise<void> {
+    this.stopping = true;
     for (const stop of this.stopMaintenance) stop();
     this.stopMaintenance = [];
+    if (this.inFlightMaintenance.size === 0) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.all([...this.inFlightMaintenance]),
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, MAINTENANCE_SHUTDOWN_WAIT_MS);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** The data source has already closed; no further repository writes may run. */
+  private get dbClosed(): boolean {
+    return this.repository.manager?.connection?.isInitialized === false;
+  }
+
+  /** The gateway is stopping or the data source has closed: maintenance in flight stops cleanly. */
+  private get closed(): boolean {
+    return this.stopping || this.dbClosed;
+  }
+
+  private trackMaintenance<T>(promise: Promise<T>): Promise<T> {
+    const settled = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.inFlightMaintenance.add(settled);
+    void settled.finally(() => this.inFlightMaintenance.delete(settled));
+    return promise;
   }
 
   /**
@@ -107,6 +156,7 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
     lifetime?: SessionWriteScope,
   ): Promise<{ row: StatusUpdate; created: boolean }> {
     const scope = lifetime ?? this.captureWrites(sessionId);
+    const rowSaved = this.holdUnsaved(sessionId, s.waStatusId);
     try {
       const existing = await this.repository.findOne({ where: { sessionId, waStatusId: s.waStatusId } });
       if (existing) return { row: existing, created: false };
@@ -146,12 +196,30 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
         throw error;
       }
 
+      // The row is there for a delete of the story to find; its media is still to be written.
+      rowSaved();
       // A row removed while its media was being written (a purge, a session delete) was never stored.
       if (keepMedia && !(await this.attachMedia(saved, sessionId, s))) return { row: saved, created: false };
       return { row: saved, created: true };
     } finally {
+      rowSaved();
       if (!lifetime) scope.close();
     }
+  }
+
+  /** Mark a story's row as not saved yet until the returned function is called (calling it again does nothing). */
+  private holdUnsaved(sessionId: string, waStatusId: string): () => void {
+    const key = `${sessionId}:${waStatusId}`;
+    for (const removal of this.removals.get(key) ?? []) removal.joined = true;
+    let release!: () => void;
+    const mine = new Promise<void>(resolve => (release = resolve));
+    // The same story may be ingested twice at once (the connect-time seed beside the live message): both are waited for.
+    const held = Promise.all([this.unsaved.get(key), mine]).then(() => undefined);
+    this.unsaved.set(key, held);
+    void held.then(() => {
+      if (this.unsaved.get(key) === held) this.unsaved.delete(key);
+    });
+    return release;
   }
 
   captureWrites(sessionId: string): SessionWriteScope {
@@ -208,12 +276,16 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
         error instanceof Error ? error.stack : String(error),
       );
       row.omitReason = 'write_failed';
-      await this.repository.update({ id: row.id, sessionId }, { omitReason: row.omitReason }).catch(err =>
-        this.logger.warn(`Failed to record the write_failed omission for status ${s.waStatusId}`, {
-          error: String(err),
-        }),
-      );
-      return true;
+      const omitted = await this.repository
+        .update({ id: row.id, sessionId }, { omitReason: row.omitReason })
+        .catch(err => {
+          this.logger.warn(`Failed to record the write_failed omission for status ${s.waStatusId}`, {
+            error: String(err),
+          });
+          return undefined;
+        });
+      // A row removed while its media was being written (a delete of the story, a purge) was never stored.
+      return omitted?.affected !== 0;
     }
 
     row.mediaPath = key;
@@ -257,36 +329,44 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
   // Reads exclude already-expired rows: WhatsApp hides a status the moment its 24h are up, but the
   // purge sweep only reaps rows every 15 minutes — without the filter an expired status would stay
   // visible in the gap.
-  async list(sessionId: string): Promise<Status[]> {
+  async list(
+    sessionId: string,
+    opts?: { limit?: number; offset?: number; take?: number; skip?: number },
+  ): Promise<Status[]> {
+    const rawTake = opts?.limit ?? opts?.take;
+    const rawSkip = opts?.offset ?? opts?.skip;
+    const take = rawTake !== undefined && Number.isFinite(rawTake) ? Math.max(0, Math.trunc(rawTake)) : undefined;
+    const skip = rawSkip !== undefined && Number.isFinite(rawSkip) ? Math.max(0, Math.trunc(rawSkip)) : undefined;
     const rows = await this.repository.find({
       where: { sessionId, expiresAt: MoreThan(Date.now()) },
       order: { postedAt: 'DESC' },
+      ...(take !== undefined ? { take } : {}),
+      ...(skip !== undefined ? { skip } : {}),
     });
     return rows.map(row => this.toStatus(row));
   }
 
-  async listByContact(sessionId: string, contactJid: string): Promise<Status[]> {
+  /** Every id a contact's rows may be stored under, the contact's own first. */
+  private async contactCandidates(contactJid: string): Promise<string[]> {
     // The same person may hold rows under both a @lid and their @c.us (the mapping was learned
     // mid-window) — match every candidate so a resolved-form query doesn't silently miss lid rows.
+    // The expansion is the one the message filters and the chat fence use: a lid's digits are never read
+    // as a phone, and an id that names no individual (a group, or one with a second @) matches only itself.
     const candidates = new Set<string>([contactJid]);
-    if (this.lidMappingStore) {
-      // parseWaId classifies the input, so an upper-case or hosted.lid input is a lid too.
-      const parsed = parseWaId(contactJid);
-      if (parsed.kind === 'lid') {
-        // A lid's digits are not a phone (the map's keys are raw digits, so a phone could collide
-        // with a lid): add the folded `<lid>@lid` form it is stored under and forward-resolve it, so
-        // rows ingested after the mapping was learned (stored under @c.us) still match.
-        candidates.add(`${parsed.userPart}@lid`);
-        const resolved = await this.lidMappingStore.findPhoneForLid(parsed.userPart);
-        if (resolved) candidates.add(`${resolved}@c.us`);
-      } else {
-        const phone = userPart(contactJid);
-        candidates.add(`${phone}@c.us`);
-        for (const lid of await this.lidMappingStore.findLidsForPhone(phone)) candidates.add(`${lid}@lid`);
-      }
+    const lids = this.lidMappingStore;
+    if (lids) {
+      const forms = await resolveJidCandidates(contactJid, {
+        resolveLid: lid => lids.findPhoneForLid(lid),
+        lidsForPhone: phone => lids.findLidsForPhone(phone),
+      });
+      for (const form of forms) candidates.add(form);
     }
+    return [...candidates];
+  }
+
+  async listByContact(sessionId: string, contactJid: string): Promise<Status[]> {
     const rows = await this.repository.find({
-      where: { sessionId, contactJid: In([...candidates]), expiresAt: MoreThan(Date.now()) },
+      where: { sessionId, contactJid: In(await this.contactCandidates(contactJid)), expiresAt: MoreThan(Date.now()) },
       order: { postedAt: 'DESC' },
     });
     return rows.map(row => this.toStatus(row));
@@ -319,7 +399,7 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
       caption: row.caption ?? undefined,
       mediaUrl:
         row.mediaPath && !row.mediaOmitted
-          ? `/api/sessions/${row.sessionId}/status/${row.waStatusId}/media`
+          ? `/api/sessions/${encodeURIComponent(row.sessionId)}/status/${encodeURIComponent(row.waStatusId)}/media`
           : undefined,
       backgroundColor: row.backgroundColor ?? undefined,
       font: row.font ?? undefined,
@@ -339,6 +419,66 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Remove a story its poster deleted, and its media file. The row goes first, so every read stops at once; a file that
+   * cannot be deleted is left to the orphan sweep. An ingest of the story that has not saved its row yet is waited for,
+   * or the story would be saved after its delete.
+   *
+   * `by` is given when the engine does not vouch for who sent the delete: Baileys passes a delete on unchecked once the
+   * story's copy has left its own message store. Then only a story of `by.poster` goes, under either of its ids (see
+   * contactCandidates), and none when the sender is unknown. Without it the engine did vouch: whatsapp-web.js reports
+   * a delete only after WhatsApp Web accepted it. Resolves to whether a story was removed.
+   */
+  async removeRevoked(sessionId: string, waStatusId: string, by?: { poster?: string }): Promise<boolean> {
+    // An undefined value is dropped from a where clause, which would then match every row of the session.
+    if (!waStatusId || (by && !by.poster)) return false;
+    // A second ingest of the story can start while the delete waits or reads (the connect-time seed beside the live
+    // message), and its lookup may run after the delete's: it would then save the story the delete just removed. So the
+    // delete waits for every ingest pending when it looks, and looks again when one started during its last pass.
+    const key = `${sessionId}:${waStatusId}`;
+    const watch = { joined: false };
+    const watching = this.removals.get(key) ?? new Set<{ joined: boolean }>();
+    watching.add(watch);
+    this.removals.set(key, watching);
+    try {
+      // Only an ingest of this story starting during a pass sets `joined`, so the loop ends with the last such ingest:
+      // stopping earlier would let that one save the story after this delete had answered.
+      let removed = false;
+      do {
+        for (let pending = this.unsaved.get(key); pending; pending = this.unsaved.get(key)) await pending;
+        watch.joined = false;
+        removed = (await this.removeStored(sessionId, waStatusId, by)) || removed;
+      } while (watch.joined);
+      return removed;
+    } finally {
+      watching.delete(watch);
+      if (watching.size === 0) this.removals.delete(key);
+    }
+  }
+
+  /** One pass of {@link removeRevoked}: the row, then its media file. Resolves to whether a row was removed. */
+  private async removeStored(sessionId: string, waStatusId: string, by?: { poster?: string }): Promise<boolean> {
+    const contactJid = by?.poster ? In(await this.contactCandidates(by.poster)) : undefined;
+    const row = await this.repository.findOne({
+      where: { sessionId, waStatusId, ...(contactJid ? { contactJid } : {}) },
+      select: { id: true, mediaPath: true },
+    });
+    if (!row) return false;
+    await this.repository.delete({ id: row.id, sessionId });
+    if (row.mediaPath) {
+      try {
+        await this.storageService.deleteFile(row.mediaPath);
+      } catch (err) {
+        this.logger.warn('Failed to delete the media of a deleted status; leaving it for the orphan sweep', {
+          mediaPath: row.mediaPath,
+          error: String(err),
+        });
+      }
+    }
+    this.logger.debug('Removed a status its poster deleted', { sessionId, statusId: waStatusId });
+    return true;
+  }
+
+  /**
    * Deletes rows (and their media files) whose `expiresAt` is before `now`. Returns the count removed.
    * A row whose media delete FAILS is kept — deleting it would orphan the file permanently (a row-less
    * file is only rediscovered by the orphan sweep after its grace window), so the row stays and the
@@ -354,21 +494,37 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
    * only repeat the failure.
    */
   async purgeExpired(now: number): Promise<number> {
+    return this.trackMaintenance(this.runPurgeExpired(now));
+  }
+
+  private async runPurgeExpired(now: number): Promise<number> {
+    const isSqlite = ['sqlite', 'better-sqlite3'].includes(this.repository.manager?.connection?.options?.type ?? '');
     let removed = 0;
     let after = this.purgeCursor;
     this.purgeCursor = undefined;
     for (let batch = 0; batch < PURGE_MAX_BATCHES_PER_RUN; batch++) {
-      const expired = await this.repository.find({
-        where: { expiresAt: LessThan(now), ...(after ? { id: MoreThan(after) } : {}) },
-        select: { id: true, mediaPath: true },
-        order: { id: 'ASC' },
-        take: PURGE_BATCH_SIZE,
-      });
+      if (this.closed) break;
+      // On SQLite, unary +s.id steers the planner to use IDX_status_updates_expiresAt instead of
+      // walking the entire primary-key autoindex when few or no rows have expired.
+      const qb = this.repository
+        .createQueryBuilder('s')
+        .select(['s.id', 's.mediaPath'])
+        .where('s.expiresAt < :now', { now });
+      if (after) qb.andWhere('s.id > :after', { after });
+      const expired = await qb
+        .orderBy(isSqlite ? '+s.id' : 's.id', 'ASC')
+        .limit(PURGE_BATCH_SIZE)
+        .getMany();
       if (expired.length === 0) break;
       after = expired[expired.length - 1].id;
 
       const deletableIds: string[] = [];
+      let stoppedMidBatch = false;
       for (const row of expired) {
+        if (this.closed) {
+          stoppedMidBatch = true;
+          break;
+        }
         try {
           if (row.mediaPath) await this.storageService.deleteFile(row.mediaPath);
           deletableIds.push(row.id);
@@ -382,11 +538,15 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
 
       // Rows whose delete failed are kept; they are retried once the walk wraps around.
       if (deletableIds.length === 0) {
-        this.purgeCursor = after;
+        if (!stoppedMidBatch) this.purgeCursor = after;
         break;
       }
-      const result = await this.repository.delete(deletableIds);
+      if (this.dbClosed) break;
+      const result = await writeUnlessRestoring(this.repository, target => target.delete(deletableIds));
+      // The next sweep finds their files gone, which it takes as deleted.
+      if (!result) break;
       removed += result.affected ?? deletableIds.length;
+      if (stoppedMidBatch || this.closed) break;
       // A short batch means the backlog is drained and the next run starts over from the lowest id;
       // a run that hits the batch cap resumes where it stopped.
       if (expired.length < PURGE_BATCH_SIZE) break;
@@ -398,32 +558,37 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
   /**
    * Reconcile the media store with the status rows: delete `statuses/` files no row references.
    * Orphans arise from the narrow crash window between the media write and its row update (row-first
-   * ingest keeps every other path consistent). Scoped to the statuses/ prefix — the media store is
-   * shared with chat media, which this sweep must never touch.
+   * ingest keeps every other path consistent). Scoped to the statuses/ prefix (the media store is
+   * shared with chat media, which this sweep must never touch).
    *
    * A file is deleted only after the sweep has seen it unreferenced for at least the grace window:
    * first-seen is tracked in memory (a restart simply restarts the grace clock, which fails safe),
    * so a file mid-ingest or freshly written is never reaped. Returns the count removed.
    */
   async sweepOrphanedMedia(now: number = Date.now()): Promise<number> {
+    return this.trackMaintenance(this.runSweepOrphanedMedia(now));
+  }
+
+  private async runSweepOrphanedMedia(now: number): Promise<number> {
+    if (this.closed) return 0;
     const graceMs = this.configService.get<number>('status.orphanGraceMs', DEFAULT_ORPHAN_GRACE_MS);
-    // The referenced set is bounded by the 24h TTL, so a single whole-set query is the cheap shape
-    // here (no chunking) — unlike the chat-media archive, whose rows can accumulate without bound.
+    // Reconciled in chunks, as the chat-media archive does: the rows are bounded by the 24h TTL, but the files under the
+    // prefix are not (a session delete leaves every file of the session behind), and listing them all before asking
+    // the database would hold every key at once. Each chunk asks only which of its own keys are referenced.
     const removed = await sweepOrphanedFiles({
       storage: this.storageService,
       prefix: STATUS_MEDIA_PREFIX,
       graceMs,
       now,
       firstSeenAt: this.orphanFirstSeenAt,
-      referencedAmong: async () => {
-        const rows = await this.repository.find({
-          where: { mediaPath: Not(IsNull()) },
-          select: { mediaPath: true },
-        });
+      chunkSize: SWEEP_CHUNK_SIZE,
+      referencedAmong: async keys => {
+        const rows = await this.repository.find({ where: { mediaPath: In(keys) }, select: { mediaPath: true } });
         return new Set(rows.map(row => row.mediaPath));
       },
       onDeleteFailed: (file, err) =>
         this.logger.warn(`Failed to delete orphaned status media ${file}`, { error: String(err) }),
+      stopped: () => this.closed,
     });
     if (removed > 0) this.logger.log(`Status media orphan sweep removed ${removed} file(s)`);
     return removed;

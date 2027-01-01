@@ -21,9 +21,51 @@ export function markNothingSent<T>(error: T): T {
   return error;
 }
 
-/** Whether an error proves nothing was handed to WhatsApp: an EngineNotSentError, or one markNothingSent recorded. */
+/**
+ * Whether an error proves nothing was handed to WhatsApp: an EngineNotSentError, or one markNothingSent recorded. Not
+ * when markOutcomeUnknown recorded it: an adapter that saw an earlier attempt of the same send reach the page says the
+ * message may have gone out, and that outweighs what the class of the later failure would prove.
+ */
 export function provesNothingSent(error: unknown): boolean {
+  if (hasUnknownOutcome(error)) return false;
   return (
     error instanceof EngineNotSentError || (error !== null && typeof error === 'object' && raisedBeforeSend.has(error))
   );
+}
+
+/** Errors an adapter marked as raised after a send was attempted, whatever their HTTP status. */
+const raisedAfterAttempt = new WeakSet<object>();
+
+/**
+ * Record that an error was raised after a send was attempted, keeping its own status and body: a not-ready 409 or an
+ * unreachable-recipient 400 an adapter answers once its write may have left proves nothing about the message, so a
+ * paced send keeps its admission, as a keyed send keeps its `Idempotency-Key`.
+ */
+export function markOutcomeUnknown<T>(error: T): T {
+  if (error !== null && typeof error === 'object') raisedAfterAttempt.add(error);
+  return error;
+}
+
+/** Whether markOutcomeUnknown recorded the error. */
+export function hasUnknownOutcome(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && raisedAfterAttempt.has(error);
+}
+
+/** Errors that ended a send before its message was written. */
+const neverWritten = new WeakSet<object>();
+
+/**
+ * Record that a send failed before its message was written, such as one to a group the account has left. Unlike
+ * markNothingSent it changes no answer and frees no `Idempotency-Key` or admission, and the send breaker goes on
+ * counting the failure: only what a batch says about the message and the spacing of a session's sends (neverWentOut)
+ * read it.
+ */
+export function markNeverWritten<T>(error: T): T {
+  if (error !== null && typeof error === 'object') neverWritten.add(error);
+  return error;
+}
+
+/** Whether markNeverWritten recorded the error. */
+export function wasNeverWritten(error: unknown): boolean {
+  return error !== null && typeof error === 'object' && neverWritten.has(error);
 }

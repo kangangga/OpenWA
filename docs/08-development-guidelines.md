@@ -274,8 +274,10 @@ export class CreateExampleDto {
 
 `@Global()` makes a module's exported providers injectable everywhere without an import, which is
 convenient exactly until two modules both assume they own a name and the injector silently picks
-one. The sanctioned set is therefore frozen at these ten — every one of them a cross-cutting
-concern that nearly every module would otherwise have to import:
+one. The sanctioned set is therefore frozen at these eleven — ten of them cross-cutting
+concerns that nearly every module would otherwise have to import, and `SearchModule`, which is global
+only so that the tool registry can take `SearchService` as an optional dependency without importing a
+module that `SEARCH_ENABLED=false` leaves out:
 
 | Module             | Path                                         | Why it is global                                      |
 | ------------------ | -------------------------------------------- | ----------------------------------------------------- |
@@ -289,8 +291,9 @@ concern that nearly every module would otherwise have to import:
 | `StorageModule`    | `src/common/storage/storage.module.ts`       | File/media storage used across modules                |
 | `LoggerModule`     | `src/common/services/logger.module.ts`       | The logger is needed literally everywhere             |
 | `AgentToolsModule` | `src/core/agent-tools/agent-tools.module.ts` | The tool registry is shared by MCP and the REST layer |
+| `SearchModule`     | `src/modules/search/search.module.ts`        | Optional `SearchService` for the MessageSearch tool   |
 
-Do not add an eleventh. A new global needs an ADR-level justification — written down and reviewed
+Do not add a twelfth. A new global needs an ADR-level justification — written down and reviewed
 with the same weight as an architecture decision record — because the cost (implicit coupling,
 order-dependent provider resolution, tests that pass only because the whole app booted) is paid by
 every future module, not by the one that opts out of an explicit `imports` entry. The default for a
@@ -472,7 +475,7 @@ npm run test:e2e -- --runInBand
 npm run lint
 ```
 
-Coverage thresholds are enforced by Jest in `package.json`. Security-sensitive code under
+Coverage thresholds are enforced by Jest in `jest.config.cjs`. Security-sensitive code under
 `src/common/security/` has stricter thresholds than the global baseline.
 
 ## 8.6 Documentation Standards
@@ -536,7 +539,11 @@ export class SessionController {
 
 There is **no custom exception base class and no global exception filter**. Handlers throw NestJS's
 built-in HTTP exceptions and NestJS's own `BaseExceptionFilter` renders them, so responses carry the
-framework default shape `{ statusCode, message, error }`.
+framework default shape `{ statusCode, message, error? }`. The `error` field is optional: DTO validation
+with detail disabled (the production default) returns `{ statusCode: 400, message: "Bad Request" }`
+without it. The `ErrorResponse` schema in `openapi.json` lists the other bodies that omit it. A handler
+that throws a built-in exception with an object body sends that object unchanged: the readiness probe's
+`503` is `{ status, details }`, with no `statusCode` or `message`.
 
 ```typescript
 throw new BadRequestException('Session is not started');
@@ -549,18 +556,28 @@ Where a failure mode recurs across engines, `src/common/errors/` defines a named
 the NestJS exception carrying the right status, so throwing it from an adapter maps to the intended
 HTTP code with no filter involved:
 
-| Error                                                                                        | Extends                        | Status |
-| -------------------------------------------------------------------------------------------- | ------------------------------ | ------ |
-| `EngineNotSupportedError`                                                                    | `NotImplementedException`      | 501    |
-| `ChannelMediaNotSupportedError`                                                              | `NotImplementedException`      | 501    |
-| `EngineNotReadyError`                                                                        | `ConflictException`            | 409    |
-| `EngineRefusedError`                                                                         | `ForbiddenException`           | 403    |
-| `EngineTransportError`                                                                       | `ServiceUnavailableException`  | 503    |
-| `ChatLabelsUnsupportedError`                                                                 | `UnprocessableEntityException` | 422    |
-| `CallNotFoundError` / `ChannelNotFoundError` / `GroupNotFoundError` / `MessageNotFoundError` | `NotFoundException`            | 404    |
+| Error                                                                                                               | Extends                        | Status |
+| ------------------------------------------------------------------------------------------------------------------- | ------------------------------ | ------ |
+| `EngineNotSupportedError`                                                                                           | `NotImplementedException`      | 501    |
+| `ChannelMediaNotSupportedError`                                                                                     | `NotImplementedException`      | 501    |
+| `EngineNotReadyError`                                                                                               | `ConflictException`            | 409    |
+| `EnginePageReloadingError`                                                                                          | `EngineNotReadyError`          | 409    |
+| `EngineRefusedError`                                                                                                | `ForbiddenException`           | 403    |
+| `EngineTransportError`                                                                                              | `ServiceUnavailableException`  | 503    |
+| `ChatLabelsUnsupportedError`                                                                                        | `UnprocessableEntityException` | 422    |
+| `CallNotFoundError` / `ChannelNotFoundError` / `GroupNotFoundError` / `LabelNotFoundError` / `MessageNotFoundError` | `NotFoundException`            | 404    |
+| `MessageMediaGoneError`                                                                                             | `NotFoundException`            | 404    |
+| `InvalidInviteCodeError` / `RecipientUnreachableError`                                                              | `BadRequestException`          | 400    |
+| `EnginePageError`                                                                                                   | `InternalServerErrorException` | 500    |
+| `RecipientLookupUnansweredError`                                                                                    | `EnginePageError`              | 500    |
+| `EngineNotSentError` / `EngineThrottledError`                                                                       | `EngineTransportError`         | 503    |
 
-Add a new one only when the condition is engine-agnostic and recurs; a one-off stays an inline
-`throw new BadRequestException(...)`.
+`EnginePageReloadingError` is the not-ready `409` a whatsapp-web.js request gets while WhatsApp Web reloads its page; its
+body carries `code` `ENGINE_PAGE_RELOADING` and `retryAfterSeconds`, and the request is safe to repeat.
+
+`src/common/errors/` holds the full set; `LidNotMappedError` there is the one plain `Error`, which engines
+throw for a caller to catch, and it carries no status. Add a new one only when the condition is
+engine-agnostic and recurs; a one-off stays an inline `throw new BadRequestException(...)`.
 
 > Do not introduce a response envelope. A `ResponseInterceptor`/`HttpExceptionFilter` pair that
 > wrapped every payload in `{ success, data, meta }` was written once, never registered, and has
@@ -572,9 +589,12 @@ Add a new one only when the condition is engine-agnostic and recurs; a one-off s
 
 ### Prerequisites
 
+The shipped `better-sqlite3` Linux x64/arm64 glibc prebuild requires glibc 2.34+. Use a newer host (Ubuntu 22.04+, Debian 12+, RHEL 9+) or the published Docker image on an older host. `npm rebuild better-sqlite3 --build-from-source` does not help while the prebuild exists: the build skips it and the loader prefers that prebuild. See [startup troubleshooting](./12-troubleshooting-faq.md#issue-source-install-fails-with-a-glibc_2xx-not-found-error).
+
 ```bash
 # Required
-- Node.js 22.19 or newer (22 LTS)
+- Node.js 22.19 or newer (22 LTS); the dashboard unit tests need 22.22.2+ on 22, 24.15+ on 24 or 26+ (jsdom)
+- glibc 2.34+ for Linux glibc source installs on x64/arm64 (including PostgreSQL deployments)
 - npm 10+
 - Docker & Docker Compose
 - Git
@@ -585,10 +605,10 @@ Add a new one only when the condition is engine-agnostic and recurs; a one-off s
 - pgAdmin or DBeaver
 ```
 
-> Dependency installation patches whatsapp-web.js for the WhatsApp Web 2.3000.x message-id rename.
-> It applies the patch with GNU `patch`, falling back to `git apply` — so Git alone is enough,
-> including on Windows outside Git Bash. With neither available the install still succeeds, but the
-> whatsapp-web.js engine then fails on every send; see `docs/12-troubleshooting-faq.md`.
+> Dependency installation runs `scripts/postinstall.js`, which applies the `whatsapp-web.js` and
+> `@whiskeysockets/baileys` Node.js transforms (`scripts/patch-*.js`) with no external `patch` or
+> `git apply` tool required. All engine patchers except `scripts/patch-wwebjs-puppeteer.js` run
+> with `--best-effort`; see `docs/12-troubleshooting-faq.md#issue-startup-logs-say-install-time-patches-are-missing`.
 >
 > The committed lockfile resolves dependencies from the npm registry and works with npm 12's default
 > Git-dependency block. Do not work around `EALLOWGIT` by changing npm or Git configuration globally;
@@ -934,11 +954,11 @@ const contact3 = await getContact('id3');
 // ✅ Good: Parallel execution
 const [contact1, contact2, contact3] = await Promise.all([getContact('id1'), getContact('id2'), getContact('id3')]);
 
-// ✅ Good: Batch processing with concurrency limit
-import pLimit from 'p-limit';
+// ✅ Good: Batch processing with concurrency limit (the repo's own gate, no extra dependency)
+import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
 
-const limit = pLimit(5); // Max 5 concurrent
-const results = await Promise.all(chatIds.map(id => limit(() => sendMessage(id, text))));
+const gate = new ConcurrencyLimiter(5); // Max 5 concurrent
+const results = await Promise.all(chatIds.map(id => gate.run(() => sendMessage(id, text))));
 ```
 
 ### Memory Management

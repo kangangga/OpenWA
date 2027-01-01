@@ -4,16 +4,24 @@ import "net/url"
 
 // ChatSummary is a chat-list entry.
 type ChatSummary struct {
-	ID              string      `json:"id"`
-	Name            string      `json:"name"`
+	ID string `json:"id"`
+	// Name is "" for a Baileys chat held under a privacy id that has no name of its own: title it by Phone, when
+	// present.
+	Name string `json:"name"`
+	// Phone is Baileys only; whatsapp-web.js sends none. The digits of a 1:1 chat WhatsApp holds under a privacy
+	// id, when the session can map it. Absent for a phone-keyed chat and when the mapping is unknown.
+	Phone           string      `json:"phone,omitempty"`
 	IsGroup         bool        `json:"isGroup"`
 	UnreadCount     int         `json:"unreadCount"`
 	LastMessage     string      `json:"lastMessage,omitempty"`
 	LastMessageType MessageType `json:"lastMessageType,omitempty"`
-	Timestamp       int64       `json:"timestamp"`
-	Kind            ChatKind    `json:"kind"`
-	Archived        bool        `json:"archived"`
-	Pinned          bool        `json:"pinned"`
+	// LastMessageFromMe reports whether this account sent the last message, on any of its devices. A
+	// pointer so an unknown direction (absent) and false stay distinct on the wire.
+	LastMessageFromMe *bool    `json:"lastMessageFromMe,omitempty"`
+	Timestamp         int64    `json:"timestamp"`
+	Kind              ChatKind `json:"kind"`
+	Archived          bool     `json:"archived"`
+	Pinned            bool     `json:"pinned"`
 	// Muted reports whether the chat is muted right now, not the expiry behind it.
 	Muted bool `json:"muted"`
 	// MuteExpiration is the epoch milliseconds the mute ends, present only when muted; 0 means

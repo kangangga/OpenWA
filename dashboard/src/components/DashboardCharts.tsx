@@ -15,7 +15,7 @@ import {
   BarChart,
   Bar,
 } from 'recharts';
-import { BarChart3 } from 'lucide-react';
+import { AlertCircle, BarChart3 } from 'lucide-react';
 import { useStatsMessagesQuery } from '../hooks/queries';
 import type { MessageType, StatsPeriod } from '../services/api';
 import { formatTick } from '../utils/chartTicks';
@@ -24,6 +24,12 @@ import { isolate, shortenLabel } from '../utils/shortenLabel';
 import './DashboardCharts.css';
 
 const PERIODS: StatsPeriod[] = ['24h', '7d', '30d'];
+
+const tooltipStyles = {
+  contentStyle: { backgroundColor: 'var(--bg-card)', border: '1px solid var(--border)' },
+  labelStyle: { color: 'var(--text-primary)' },
+  itemStyle: { color: 'var(--text-primary)' },
+};
 
 // Stable, distinct color per message type (recharts needs literal colors). Keyed by type name, not
 // array index, so a slice keeps its color even when the set of present types changes between requests.
@@ -106,9 +112,17 @@ export function DashboardCharts() {
         </div>
       </div>
 
+      {/* A failed refetch keeps the charts on screen, which can be out of date. */}
+      {isError && hasData && (
+        <div className="error-banner" role="alert">
+          <AlertCircle size={20} />
+          <span className="error-banner-text">{t('dashboard.charts.error')}</span>
+        </div>
+      )}
+
       {isLoading ? (
         <div className="charts-empty">{t('common.loading')}</div>
-      ) : isError ? (
+      ) : isError && !hasData ? (
         <div className="charts-empty">{t('dashboard.charts.error')}</div>
       ) : !hasData ? (
         <div className="charts-empty">{t('dashboard.charts.empty')}</div>
@@ -131,8 +145,8 @@ export function DashboardCharts() {
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
                 <XAxis dataKey="label" tick={{ fontSize: 12, fill: 'var(--text-secondary)' }} />
                 <YAxis allowDecimals={false} tick={{ fontSize: 12, fill: 'var(--text-secondary)' }} />
-                <Tooltip />
-                <Legend />
+                <Tooltip {...tooltipStyles} />
+                <Legend labelStyle={{ color: 'var(--text-secondary)' }} />
                 <Area
                   type="monotone"
                   dataKey="sent"
@@ -165,8 +179,8 @@ export function DashboardCharts() {
                       <Cell key={entry.name} fill={colorForType(entry.name)} />
                     ))}
                   </Pie>
-                  <Tooltip />
-                  <Legend />
+                  <Tooltip {...tooltipStyles} />
+                  <Legend labelStyle={{ color: 'var(--text-secondary)' }} />
                 </PieChart>
               </ResponsiveContainer>
             )}
@@ -190,7 +204,7 @@ export function DashboardCharts() {
                     // keeps the full label.
                     tickFormatter={(label: string) => isolate(shortenLabel(String(label)))}
                   />
-                  <Tooltip />
+                  <Tooltip {...tooltipStyles} />
                   <Bar dataKey="count" name={t('dashboard.charts.messages')} fill="#25d366" radius={[0, 4, 4, 0]} />
                 </BarChart>
               </ResponsiveContainer>

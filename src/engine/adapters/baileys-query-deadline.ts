@@ -1,30 +1,25 @@
 import { HttpException } from '@nestjs/common';
+import type { BinaryNode, WASocket } from '@whiskeysockets/baileys';
+import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
+import { markOutcomeUnknown } from '../../common/errors/engine-not-sent.error';
 
 /**
- * A deadline OpenWA owns, for Baileys calls whose outcome cannot be read from their return value.
+ * A deadline OpenWA owns for a Baileys call.
  *
- * Baileys' `query()` catches its own `defaultQueryTimeoutMs` and RESOLVES `undefined` rather than
- * throwing (Socket/socket.js: "Catch timeout and return undefined instead of throwing"). Callers
- * downstream of that split two ways:
+ * Baileys gives up on a query WhatsApp never answers only at its `defaultQueryTimeoutMs` (60 s; since 7.1 it then
+ * rejects with a 408 naming the query, see {@link isUnansweredQuery}). That is past this repo's 30 s budget and past
+ * `session.proxyTimeoutMs`, by which a proxied request has already given up. Two kinds of call are bounded here:
  *
- *  - those that can still tell the cases apart from the value (`onWhatsApp` resolves `undefined` where
- *    a real answer is an array, an invite-code read an absent code). They check the value, and are
- *    bounded here all the same: Baileys' 60 s is past this budget and `session.proxyTimeoutMs`;
- *  - those that cannot, because the library discards the result. Every group and profile WRITE is
- *    in this second group: `groupLeave`, `groupUpdateSubject`, `groupSettingUpdate` and their
- *    siblings all `await groupQuery(...)` and return void, so the call resolves identically whether
- *    WhatsApp confirmed the change or never answered at all.
+ *  - lookups the routes promise a prompt answer for (`onWhatsApp`, an invite-code read);
+ *  - every group and profile WRITE. `groupUpdateSubject`, `groupSettingUpdate` and their siblings all
+ *    `await groupQuery(...)` and return void, so before the library's own 60 s nothing tells a change WhatsApp
+ *    confirmed from one it has not answered.
  *
- * For the second group a clock is the only discriminator there is. Shape follows
- * `withInboundDownloadTimeout` (inbound-media-cap.ts): an unref'd timer, cleared in a `finally`,
- * and the abandoned call's late rejection defused so it cannot surface unhandled.
- *
- * Abandoning the call does NOT cancel it — the underlying query settles on Baileys' own 60s clock
- * and is discarded. That is harmless here because nothing loops on it; where an unanswered query
- * drives a loop instead (`resyncAppState`), a deadline would hide the leak rather than stop it and
- * the fix belongs in the library.
+ * Shape follows `withInboundDownloadTimeout` (inbound-media-cap.ts): an unref'd timer, cleared in a `finally`, and the
+ * abandoned call's late rejection defused so it cannot surface unhandled. Abandoning the call does NOT cancel it: the
+ * underlying query settles on Baileys' own clock and is discarded, which is harmless because nothing waits on it.
  */
 export async function withQueryDeadline<T>(work: Promise<T>, timeoutMs: number, detail: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
@@ -39,22 +34,50 @@ export async function withQueryDeadline<T>(work: Promise<T>, timeoutMs: number, 
       }),
     ]);
   } catch (error) {
-    // The connection closed under the call: a query still waiting rejects with the bare WebSocket close code
-    // (Baileys hands the `close` event's argument to reject), and a write on a socket that is no longer open
-    // throws Baileys' Boom('Connection Closed', 428), which carries no data. Neither has a WA code a caller can
-    // classify, so both would reach the client as a 500. A WhatsApp answer carries its code or GraphQL error as data.
+    // Two failures carry no WhatsApp code a caller can classify, and would reach the client as a 500:
+    //  1. the connection closed under the call: a query still waiting rejects with the bare WebSocket close code,
+    //     and a write on a socket that is no longer open throws Boom('Connection Closed', 428) with no data;
+    //  2. Baileys gave up on the query first (isUnansweredQuery), when the caller's budget is past its 60 s.
+    // A write that timed out (`promiseTimeout`, `data: { stack }`) stays as it is: its frame may be on the wire.
     const boom = error as { isBoom?: unknown; data?: unknown; output?: { statusCode?: unknown } } | null;
     if (typeof error === 'number' || (boom?.isBoom === true && boom.output?.statusCode === 428 && !boom.data)) {
       throw new EngineTransportError(
         `The connection to WhatsApp closed${typeof error === 'number' ? ` (code ${error})` : ''} before it answered`,
       );
     }
+    if (isUnansweredQuery(error)) throw new EngineTransportError(detail);
     throw error;
   } finally {
     // clearTimeout tolerates undefined, so no guard — a guard here would be a branch no test can
     // reach, since the race always assigns the timer before it can settle.
     clearTimeout(timer);
   }
+}
+
+/**
+ * Baileys' rejection of a query WhatsApp never answered: since 7.1 `waitForMessage` throws a 408 naming the query
+ * (`data: { msgId, timeoutMs }`). A write that timed out (`promiseTimeout`) carries `{ stack }` instead, and an
+ * acknowledgement that never came carries no data, so neither reads as one.
+ */
+export function isUnansweredQuery(error: unknown): boolean {
+  const boom = error as { isBoom?: unknown; data?: unknown; output?: { statusCode?: unknown } } | null;
+  return (
+    boom?.isBoom === true &&
+    boom.output?.statusCode === 408 &&
+    typeof boom.data === 'object' &&
+    boom.data !== null &&
+    'msgId' in boom.data
+  );
+}
+
+/**
+ * A write that failed under the library: it timed out (the other 408 of {@link isUnansweredQuery}), or the connection's
+ * own error came back for it, which carries a `code`. The frame may be on the wire all the same.
+ */
+export function isFailedWrite(error: unknown): boolean {
+  const failure = error as { code?: unknown; isBoom?: unknown; output?: { statusCode?: unknown } } | null;
+  const timedOut = failure?.isBoom === true && failure.output?.statusCode === 408 && !isUnansweredQuery(error);
+  return timedOut || typeof failure?.code === 'string';
 }
 
 /**
@@ -83,6 +106,62 @@ export async function guardLookup<T>(work: Promise<T>, operation: string): Promi
 /** {@link withQueryDeadline} for a write whose confirmation the library discards; the error names the operation. */
 export function confirmedWrite<T>(work: Promise<T>, timeoutMs: number, operation: string): Promise<T> {
   return withQueryDeadline(work, timeoutMs, `WhatsApp did not confirm ${operation} in time`);
+}
+
+/** How long the answer to a message is listened for, counted from before the lookups a send to a large group makes. */
+const ANSWER_LISTEN_MS = 5 * 60_000;
+
+/** What gives up each answer listened for, by the socket it is to come on. */
+const listening = new WeakMap<WASocket, Set<(reason: Error) => void>>();
+
+/**
+ * Listen, from before it goes out, for what WhatsApp says of the message sent under `id`. It answers every message with an
+ * acknowledgement of that id, and the library waits for the one of a channel message only: a send resolves once written.
+ * Nothing answers once the connection ended, and one the library ends itself takes the listeners of its own waits along.
+ */
+export function listenForAnswer(sock: WASocket, id: string): Promise<BinaryNode> {
+  const waits = listening.get(sock) ?? new Set();
+  if (!listening.has(sock)) {
+    listening.set(sock, waits);
+    sock.registerConnectionEndHandler?.(() => waits.forEach(giveUp => giveUp(new Error('Connection Closed'))));
+  }
+  const answer = new Promise<BinaryNode>((resolve, reject) => {
+    waits.add(reject);
+    void sock
+      .waitForMessage<BinaryNode>(id, ANSWER_LISTEN_MS)
+      .then(resolve, reject)
+      .finally(() => waits.delete(reject));
+  });
+  answer.catch(() => undefined);
+  return answer;
+}
+
+/**
+ * Wait for the answer to a message that was written, and throw unless WhatsApp accepted it. It is the first stanza that came
+ * back under the message's id: an acknowledgement, whose `error` is a refusal, or the receipt of a device that got the
+ * message, which WhatsApp passes on only of one it accepted. No answer proves nothing either way, and is a 503 unless
+ * `unanswered` gives another error, either of them marked so (markOutcomeUnknown).
+ */
+export async function acceptedByWhatsApp(
+  answer: Promise<BinaryNode>,
+  timeoutMs: number,
+  what: string,
+  unanswered?: () => Error | undefined,
+): Promise<void> {
+  const silence = `WhatsApp did not confirm ${what}, which may have been applied`;
+  let stanza: BinaryNode;
+  try {
+    stanza = await withQueryDeadline(answer, timeoutMs, silence);
+  } catch {
+    throw markOutcomeUnknown(unanswered?.() ?? new EngineTransportError(silence));
+  }
+  const code = stanza.tag === 'ack' ? stanza.attrs.error : undefined;
+  if (!code) return;
+  if (code === '429') throw new EngineThrottledError(`WhatsApp rate-limited ${what} (code ${code})`);
+  if (code === '408' || /^5\d\d$/.test(code)) {
+    throw new EngineTransportError(`WhatsApp could not process ${what} (code ${code})`);
+  }
+  throw new EngineRefusedError(`WhatsApp refused ${what} (code ${code})`);
 }
 
 /**

@@ -104,7 +104,7 @@ time blocks the event loop every session shares) and 1.6 s on Postgres. So `cont
 1. The database returns at most **1,000 candidates**: the most recently stored messages that contain
    every term, newest first. Both dialects answer that order from an index and stop once they hold
    1,000 matches. SQLite reads its trigram index in insertion order; Postgres walks the existing
-   `IDX_messages_createdAt` b-tree backward for a common term, or reads the few matches of a rare one
+   `IDX_messages_createdAt_direction_sessionId` b-tree backward for a common term, or reads the few matches of a rare one
    from the GIN index. That early stop needs PostgreSQL 13 or newer, whose incremental sort breaks
    `createdAt` ties by `id` during the walk: PostgreSQL 12 reads and sorts every match, so there a
    common term costs in proportion to the messages holding it (about 40 ms for 80,000 matches).
@@ -176,12 +176,12 @@ it into Postgres); `match=contains` folds a few letters differently on each, see
 
 All search configuration lives in the environment (`.env` / Compose):
 
-| Variable                  | Default        | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| ------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SEARCH_ENABLED`          | `true` (unset) | Set to `false` to remove the `/search` route and the entire search module — zero footprint, no DI wiring. The migration still runs (so the index is ready if you re-enable).                                                                                                                                                                                                                                                                  |
-| `SEARCH_PROVIDER`         | `auto`         | `auto` selects the built-in provider at runtime and lets an enabled plugin provider supersede it; `builtin-fts` pins the built-in explicitly; `none` leaves the registry empty — the module and the route stay mounted, but with no active provider `/api/search` answers `501`. Those three are the only accepted values — anything else (including a plugin id) fails boot.                                                                 |
-| `SEARCH_LIMIT_MAX`        | `100`          | Hard cap applied to the `limit` query parameter, so a caller cannot request an unbounded result set.                                                                                                                                                                                                                                                                                                                                          |
-| `SEARCH_CONTAINS_ENABLED` | `false`        | Set to `true` to accept `match=contains`: the built-in provider then builds its trigram index after the HTTP listener is up (see [26.9](#269-enabling-matchcontains)), and the `MessageSearch` MCP tool searches with `match=contains` by default. While it is `false`, `match=contains` answers `501` naming this variable, and the tool defaults to `match=word`. Like the other booleans, a value other than `true` or `false` fails boot. |
+| Variable                  | Default        | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SEARCH_ENABLED`          | `true` (unset) | Set to `false` to remove the `/search` route and the entire search module — zero footprint, no DI wiring. The migration still runs (so the index is ready if you re-enable).                                                                                                                                                                                                                                                                                          |
+| `SEARCH_PROVIDER`         | `auto`         | `auto` selects the built-in provider at runtime and lets an enabled plugin provider supersede it for unrestricted queries (chat-restricted keys fall back to `builtin-fts` when available); `builtin-fts` pins the built-in explicitly; `none` leaves the registry empty: the module and the route stay mounted, but with no active provider `/api/search` answers `501`. Those three are the only accepted values; anything else (including a plugin id) fails boot. |
+| `SEARCH_LIMIT_MAX`        | `100`          | Hard cap applied to the `limit` query parameter, so a caller cannot request an unbounded result set.                                                                                                                                                                                                                                                                                                                                                                  |
+| `SEARCH_CONTAINS_ENABLED` | `false`        | Set to `true` to accept `match=contains`: the built-in provider then builds its trigram index after the HTTP listener is up (see [26.9](#269-enabling-matchcontains)), and the `MessageSearch` MCP tool searches with `match=contains` by default. While it is `false`, `match=contains` answers `501` naming this variable, and the tool defaults to `match=word`. Like the other booleans, a value other than `true` or `false` fails boot.                         |
 
 ### The opt-out footprint note
 
@@ -232,8 +232,10 @@ GET /api/search?q=<term>&match=<word|contains>&sessionId=<id>&chatId=<id>&direct
   carries no `sessionIds` field (it would be rejected as non-whitelisted).
 - **Chat scope applies the same way.** A key with a non-empty `allowedChats` searches only those
   chats: the built-in provider narrows its hits before `limit`, `offset` and `total` apply, an explicit
-  `chatId` outside the allowlist answers `403`, and a plugin provider answers `403` for such a key
-  (set `SEARCH_PROVIDER=builtin-fts` to allow scoped search). On SQLite the `match=word` hits of a key
+  `chatId` outside the allowlist answers `403`, and under `SEARCH_PROVIDER=auto` an active plugin
+  provider falls back to the built-in provider for that request instead of failing. When `builtin-fts`
+  is unavailable or `SEARCH_PROVIDER` is not `auto`, a plugin provider answers `403` for such a key
+  (set `SEARCH_PROVIDER=builtin-fts` or `auto` to allow scoped search). On SQLite the `match=word` hits of a key
   scoped to sessions or chats carry no `score`, because the value is computed over the whole index and
   would reflect messages outside its scope; the hits stay in relevance order. A `match=contains` score
   reads only its own message, so every key gets it.
@@ -338,7 +340,7 @@ answering its health probe (a boot that outlasts the Helm startup probe is resta
   different `POSTGRES_SCHEMA`s of one database do not wait on each other: one builds, the others answer
   `501` until the index is valid, trying the lock again every 30 seconds in case the one building
   dies or fails. A build that died (a killed pod) leaves an INVALID index, which the next build drops
-  and rebuilds. The candidate query walks the existing `IDX_messages_createdAt` index, so contains search
+  and rebuilds. The candidate query walks the existing `IDX_messages_createdAt_direction_sessionId` index, so contains search
   adds no other index.
 
   The index holds `openwa_unaccent(body)`, which PostgreSQL only indexes because the wrapper is declared

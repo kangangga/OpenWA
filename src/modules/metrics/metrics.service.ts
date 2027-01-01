@@ -1,4 +1,4 @@
-import { createHistogram, performance } from 'node:perf_hooks';
+import { createHistogram } from 'node:perf_hooks';
 import {
   HttpException,
   HttpStatus,
@@ -18,6 +18,7 @@ import { limiterKeyForIp, resolveClientIp, type RequestLike } from '../../common
 import { SlidingWindowLimiter } from '../events/ws-rate-limit';
 import { StatsService, type OverviewStats } from '../stats/stats.service';
 import { getWebhookDeliveryFailuresTotal } from '../../common/metrics/webhook-delivery-metrics';
+import { getIngressDedupBodyMismatchesTotal } from '../../common/metrics/ingress-metrics';
 import {
   getSessionReconnectAttemptsTotal,
   getSessionReconnectLoopAlertsTotal,
@@ -26,6 +27,7 @@ import { getRestrictedSessionCount } from '../../common/metrics/session-restrict
 import { getSendPacingRefusals } from '../../common/metrics/send-pacing-metrics';
 import { renderHttpRequestMetrics } from '../../common/metrics/request-metrics';
 import { getUnhandledRejections } from '../../common/metrics/process-error-metrics';
+import { getInboundMediaDownloads } from '../../engine/adapters/wwebjs-inbound-media-metrics';
 import { createLogger } from '../../common/services/logger.service';
 
 /**
@@ -73,6 +75,8 @@ export class MetricsService implements OnModuleDestroy {
   private readonly logger = createLogger('MetricsService');
 
   private cachedRender: { at: number; text: string } | null = null;
+  /** The render in progress, which scrapes that arrive meanwhile share. */
+  private pendingRender: Promise<string> | null = null;
   private pendingOverview: Promise<OverviewStats | null> | null = null;
   private pendingSince = 0;
   /** What the newest read to finish kept: its result and when it started, or nothing after a failure. */
@@ -95,11 +99,8 @@ export class MetricsService implements OnModuleDestroy {
    */
   private readonly loopDelay = createHistogram();
   private lastTick = performance.now();
-  private readonly loopSampler = setInterval(() => {
-    const now = performance.now();
-    this.loopDelay.record(Math.max(1, Math.round((now - this.lastTick) * 1e6)));
-    this.lastTick = now;
-  }, LOOP_DELAY_RESOLUTION_MS).unref();
+  private loopSampler: ReturnType<typeof setInterval> | null = null;
+  private destroyed = false;
 
   constructor(
     private readonly config: ConfigService,
@@ -107,10 +108,29 @@ export class MetricsService implements OnModuleDestroy {
     // Registered only with QUEUE_ENABLED=true (see metrics.module.ts); absent otherwise.
     @Optional() @InjectQueue(QUEUE_NAMES.WEBHOOK) private readonly webhookQueue?: Queue,
     @Optional() @InjectQueue(QUEUE_NAMES.INGRESS) private readonly ingressQueue?: Queue,
-  ) {}
+  ) {
+    if (this.token) {
+      this.ensureLoopSampler();
+    }
+  }
+
+  private ensureLoopSampler(): void {
+    if (this.destroyed || this.loopSampler) return;
+    this.lastTick = performance.now();
+    this.loopSampler = setInterval(() => {
+      const now = performance.now();
+      this.loopDelay.record(Math.max(1, Math.round((now - this.lastTick) * 1e6)));
+      this.lastTick = now;
+    }, LOOP_DELAY_RESOLUTION_MS);
+    this.loopSampler.unref?.();
+  }
 
   onModuleDestroy(): void {
-    clearInterval(this.loopSampler);
+    this.destroyed = true;
+    if (this.loopSampler) {
+      clearInterval(this.loopSampler);
+      this.loopSampler = null;
+    }
   }
 
   private get token(): string {
@@ -144,11 +164,21 @@ export class MetricsService implements OnModuleDestroy {
 
   /** Render the current metrics in Prometheus text exposition format (memoized for a short TTL). */
   async render(): Promise<string> {
-    const now = Date.now();
+    this.ensureLoopSampler();
+    const now = performance.now();
     if (this.cachedRender && now - this.cachedRender.at < METRICS_RENDER_TTL_MS) {
       return this.cachedRender.text;
     }
+    // A render reads and then resets the event-loop histogram, and its text is what the next five seconds of scrapes
+    // are served. Scrapes that arrive while one runs share it: a second render would read the emptied histogram,
+    // tell its caller there was no stall, and overwrite the cache with that.
+    this.pendingRender ??= this.renderFresh(now).finally(() => {
+      this.pendingRender = null;
+    });
+    return this.pendingRender;
+  }
 
+  private async renderFresh(now: number): Promise<string> {
     // The database-derived series are best-effort. Awaiting them unguarded meant a single rejected
     // query — a statement timeout, pool exhaustion, SQLITE_BUSY under load, or a genuine outage —
     // answered the whole scrape with a 500, so Prometheus lost the process, HTTP and webhook series
@@ -234,6 +264,11 @@ export class MetricsService implements OnModuleDestroy {
     );
     lines.push('# TYPE openwa_webhook_delivery_failures_total counter');
     lines.push(`openwa_webhook_delivery_failures_total ${getWebhookDeliveryFailuresTotal()}`);
+    lines.push(
+      '# HELP openwa_ingress_dedup_body_mismatches_total Ingress requests with different body bytes under an existing delivery id since process start.',
+    );
+    lines.push('# TYPE openwa_ingress_dedup_body_mismatches_total counter');
+    lines.push(`openwa_ingress_dedup_body_mismatches_total ${getIngressDedupBodyMismatchesTotal()}`);
 
     lines.push(
       '# HELP openwa_session_reconnect_attempts_total Reconnect attempts scheduled across all sessions since process start.',
@@ -248,6 +283,16 @@ export class MetricsService implements OnModuleDestroy {
     lines.push('# HELP openwa_sessions_restricted Sessions whose account WhatsApp is currently restricting.');
     lines.push('# TYPE openwa_sessions_restricted gauge');
     lines.push(`openwa_sessions_restricted ${getRestrictedSessionCount()}`);
+
+    const mediaDownloads = getInboundMediaDownloads();
+    lines.push(
+      '# HELP openwa_inbound_media_downloads_total Inbound media download outcomes of the whatsapp-web.js engine since process start; always 0 on Baileys.',
+    );
+    lines.push('# TYPE openwa_inbound_media_downloads_total counter');
+    lines.push(`openwa_inbound_media_downloads_total{outcome="ok"} ${mediaDownloads.ok}`);
+    lines.push(`openwa_inbound_media_downloads_total{outcome="omitted_cap"} ${mediaDownloads.omitted_cap}`);
+    lines.push(`openwa_inbound_media_downloads_total{outcome="omitted_error"} ${mediaDownloads.omitted_error}`);
+    lines.push(`openwa_inbound_media_downloads_total{outcome="omitted_timeout"} ${mediaDownloads.omitted_timeout}`);
 
     // Emitted only once a refusal has actually happened, like the HTTP series: a family that appears
     // at its first occurrence is easier to alert on than one pinned at zero for every reason.
@@ -277,7 +322,7 @@ export class MetricsService implements OnModuleDestroy {
    * A read that only runs late is kept when it completes; a failed one discards what an earlier read kept.
    */
   private readOverviewOrNull(): Promise<OverviewStats | null> {
-    const now = Date.now();
+    const now = performance.now();
     if (this.pendingOverview) {
       const waited = now - this.pendingSince;
       if (waited < STATS_READ_TIMEOUT_MS) return this.pendingOverview;
@@ -328,7 +373,7 @@ export class MetricsService implements OnModuleDestroy {
 
   private recentOverview(): OverviewStats | null {
     const last = this.lastOverview;
-    return last && Date.now() - last.at < STATS_STALE_MAX_MS ? last.overview : null;
+    return last && performance.now() - last.at < STATS_STALE_MAX_MS ? last.overview : null;
   }
 
   /**

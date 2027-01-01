@@ -1,9 +1,10 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post } from '@nestjs/common';
-import { ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { ApiBody, ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ConversionStatusResponseDto, ConvertedMediaResponseDto } from './dto/media-response.dto';
 import { MediaConversionService } from './media-conversion.service';
 import { ConvertMediaDto } from './dto/convert-media.dto';
-import { RequireRole } from '../auth/decorators/auth.decorators';
+import { Capability, RequireRole } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { MEDIA_URL_PROXY_503 } from '../../common/openapi/engine-status-responses';
 
@@ -26,6 +27,7 @@ import { MEDIA_URL_PROXY_503 } from '../../common/openapi/engine-status-response
 export class MediaController {
   constructor(private readonly mediaConversion: MediaConversionService) {}
 
+  @Capability(ApiKeyCapability.MEDIA_CONVERT)
   @Get('convert')
   @ApiOperation({ summary: 'Whether server-side media conversion is available' })
   @ApiResponse({
@@ -40,10 +42,15 @@ export class MediaController {
   }
 
   // 200, not 201: this creates no resource, it answers with a representation of what was sent.
+  @Capability(ApiKeyCapability.MEDIA_CONVERT)
   @Post('convert/voice')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Convert audio into a WhatsApp voice note (Ogg/Opus)' })
+  @ApiBody({
+    type: ConvertMediaDto,
+    examples: { fromUrl: { summary: 'Fetch the media from a URL', value: { url: 'https://example.com/note.m4a' } } },
+  })
   @ApiResponse({
     status: 200,
     description:
@@ -69,10 +76,15 @@ export class MediaController {
     return this.mediaConversion.convertToVoice(sessionId, dto);
   }
 
+  @Capability(ApiKeyCapability.MEDIA_CONVERT)
   @Post('convert/video')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Convert video into a WhatsApp-compatible MP4' })
+  @ApiBody({
+    type: ConvertMediaDto,
+    examples: { fromUrl: { summary: 'Fetch the media from a URL', value: { url: 'https://example.com/clip.mov' } } },
+  })
   @ApiResponse({
     status: 200,
     description:

@@ -10,8 +10,22 @@ export class ChatSummaryDto {
   @ApiProperty({ example: '628111@c.us' })
   id!: string;
 
-  @ApiProperty({ example: 'Alice' })
+  @ApiProperty({
+    description:
+      "The chat's name. It can be an empty string for a Baileys chat held under a privacy id (@lid), which a client " +
+      'titles by `phone`.',
+    example: 'Alice',
+  })
   name!: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Baileys only; whatsapp-web.js lists none. Phone digits of a 1:1 chat WhatsApp holds under a privacy id ' +
+      '(@lid), when this session can map it. Absent for a phone-keyed chat and when the mapping is unknown. ' +
+      'Not a display name: an unnamed chat is titled from these digits, and a saved name still wins.',
+    example: '5491154759191',
+  })
+  phone?: string;
 
   @ApiProperty({ description: 'Retained for back-compat; true for @g.us chats.', example: false })
   isGroup!: boolean;
@@ -34,6 +48,14 @@ export class ChatSummaryDto {
     example: 'image',
   })
   lastMessageType?: MessageType;
+
+  @ApiPropertyOptional({
+    description:
+      'Whether this account sent the message lastMessage was built from, on any of its devices. Absent when ' +
+      'the chat has no such message or the engine cannot read its direction: unknown, not false.',
+    example: false,
+  })
+  lastMessageFromMe?: boolean;
 
   @ApiProperty({ description: 'Archived state, as set via POST /sessions/{sessionId}/chats/archive.', example: false })
   archived!: boolean;

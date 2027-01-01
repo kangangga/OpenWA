@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Plus, X } from 'lucide-react';
 import {
@@ -10,7 +10,8 @@ import {
   type WebhookFilterOperator,
 } from '../services/api';
 import { filterValueLabel } from '../utils/enumLabels';
-import { normalizePhoneText } from '../utils/phone';
+import { chatTitle } from '../utils/formatPhone';
+import { normalizePhoneText, phoneQueryDigits } from '../utils/phone';
 import { MAX_FILTER_CONDITIONS, MAX_FILTER_TEXT_LENGTH } from '../utils/webhookFilters';
 import { isComposingKey } from '../utils/composition';
 import './FilterBuilder.css';
@@ -64,12 +65,13 @@ const isTooLong = (raw: string) => !raw.includes('@') && phoneDigits(raw).length
 
 /**
  * Accepts a full JID or a phone number; normalizes bare numbers to `<digits>@c.us`. More than 15 digits (E.164) is no
- * phone number, such as two numbers typed with a space between them, so it is not added.
+ * phone number, such as two numbers typed with a space between them, so it is not added. Nor is a list: the gateway
+ * takes it as the id of one chat, which matches nobody in it.
  */
 function normalizeToJid(raw: string): string | null {
   const value = raw.trim();
-  if (!value) return null;
-  if (value.includes('@')) return value.toLowerCase();
+  if (!value || /[,;]/.test(value)) return null;
+  if (value.includes('@')) return /^[^\s@]+@[^\s@]+$/.test(value) ? value.toLowerCase() : null;
   const digits = phoneDigits(value);
   return digits && digits.length <= PHONE_MAX_DIGITS ? `${digits}@c.us` : null;
 }
@@ -78,40 +80,69 @@ interface ContactChipsInputProps {
   value: string[];
   onChange: (next: string[]) => void;
   chats: Chat[];
+  setTextsLeft?: Dispatch<SetStateAction<number>>;
 }
 
-function ContactChipsInput({ value, onChange, chats }: ContactChipsInputProps) {
+function ContactChipsInput({ value, onChange, chats, setTextsLeft }: ContactChipsInputProps) {
   const { t } = useTranslation();
   const [text, setText] = useState('');
   const [open, setOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const blurTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(blurTimer.current), []);
+  const textLeft = text.trim() !== '';
+  useEffect(() => {
+    if (!textLeft || !setTextsLeft) return undefined;
+    setTextsLeft(count => count + 1);
+    return () => setTextsLeft(count => count - 1);
+  }, [textLeft, setTextsLeft]);
 
   const suggestions = useMemo(() => {
     const query = text.trim().toLowerCase();
+    // A number typed as it is written, with its spaces, plus sign or parentheses, is compared by its digits.
+    const digits = phoneQueryDigits(text);
     const chosen = new Set(value);
     return (
       chats
         .filter(c => !chosen.has(c.id))
-        .filter(c => !query || c.name.toLowerCase().includes(query) || c.id.toLowerCase().includes(query))
+        .filter(
+          c =>
+            !query ||
+            c.name.toLowerCase().includes(query) ||
+            c.id.toLowerCase().includes(query) ||
+            (digits !== '' && (c.id.includes(digits) || c.phone?.includes(digits))),
+        )
         // The dropdown scrolls, so this only bounds how much of an account with up to 1000 chats is
         // rendered on every keystroke. Typing narrows the list further.
         .slice(0, 50)
     );
   }, [text, chats, value]);
 
-  const labelFor = (jid: string) => chats.find(c => c.id === jid)?.name ?? jid;
+  // A chat with no name (Baileys lists an unnamed privacy-id chat with `''`) is called by its number, as the list does.
+  const labelFor = (jid: string) => {
+    const chat = chats.find(c => c.id === jid);
+    return chat ? chatTitle(chat) : jid;
+  };
   const add = (jid: string) => {
     if (jid && !value.includes(jid)) onChange([...value, jid]);
     setText('');
     // A suggestion picked with the keyboard holds focus and is about to leave the list; keep focus in the field.
     inputRef.current?.focus();
   };
+  const typedJid = normalizeToJid(text);
   const addTyped = () => {
-    const jid = normalizeToJid(text);
-    if (jid) add(jid);
+    if (typedJid) add(typedJid);
   };
+  // Why the text in the field is no chip: always for a number that is too long, and else once the list under the field
+  // is closed or offers nothing.
+  const note = isTooLong(text)
+    ? t('messageTester.tooLong', { max: PHONE_MAX_DIGITS })
+    : textLeft && (!open || (!typedJid && suggestions.length === 0)) && t('webhooks.filters.notAdded');
+  const noteLine = note && (
+    <div className="chips-suggestion-note" role="status">
+      {note}
+    </div>
+  );
 
   return (
     <div
@@ -127,7 +158,7 @@ function ContactChipsInput({ value, onChange, chats }: ContactChipsInputProps) {
       <div className="chips-row">
         {value.map(jid => (
           <span key={jid} className="chip" title={jid}>
-            {labelFor(jid)}
+            <bdi>{labelFor(jid)}</bdi>
             <button
               type="button"
               className="chip-remove"
@@ -162,7 +193,7 @@ function ContactChipsInput({ value, onChange, chats }: ContactChipsInputProps) {
           }}
         />
       </div>
-      {open && (suggestions.length > 0 || text.trim()) && (
+      {open && (suggestions.length > 0 || textLeft) && (
         <div className="chips-suggestions">
           {suggestions.map(c => (
             <button
@@ -172,27 +203,26 @@ function ContactChipsInput({ value, onChange, chats }: ContactChipsInputProps) {
               onMouseDown={e => e.preventDefault()}
               onClick={() => add(c.id)}
             >
-              <span className="chips-suggestion-name">{c.name || c.id}</span>
-              <span className="chips-suggestion-id">{c.id}</span>
+              <span className="chips-suggestion-name">{chatTitle(c)}</span>
+              <span className="chips-suggestion-id">
+                <bdi dir="ltr">{c.id}</bdi>
+              </span>
             </button>
           ))}
-          {text.trim() && normalizeToJid(text) && (
+          {typedJid && (
             <button
               type="button"
               className="chips-suggestion chips-suggestion-add"
               onMouseDown={e => e.preventDefault()}
               onClick={addTyped}
             >
-              {t('webhooks.filters.addValue', { value: normalizeToJid(text) })}
+              {t('webhooks.filters.addValue', { value: typedJid })}
             </button>
           )}
-          {isTooLong(text) && (
-            <div className="chips-suggestion-note" role="status">
-              {t('messageTester.tooLong', { max: PHONE_MAX_DIGITS })}
-            </div>
-          )}
+          {noteLine}
         </div>
       )}
+      {!open && noteLine}
     </div>
   );
 }
@@ -201,9 +231,17 @@ interface FilterBuilderProps {
   filters: WebhookFilters | null | undefined;
   onChange: (filters: WebhookFilters | null) => void;
   chats: Chat[];
+  /** The heading and the line under it, for conditions that are not a webhook's. */
+  title?: string;
+  hint?: string;
+  /**
+   * Counts the contact fields that hold text not added to their condition. `filters` does not have it, so a form saved
+   * meanwhile would leave out a chat its author sees in the field.
+   */
+  setTextsLeft?: Dispatch<SetStateAction<number>>;
 }
 
-export function FilterBuilder({ filters, onChange, chats }: FilterBuilderProps) {
+export function FilterBuilder({ filters, onChange, chats, title, hint, setTextsLeft }: FilterBuilderProps) {
   const { t } = useTranslation();
   const conditions = filters?.conditions ?? [];
 
@@ -232,8 +270,8 @@ export function FilterBuilder({ filters, onChange, chats }: FilterBuilderProps) 
   return (
     <div className="filter-builder">
       <div className="filter-builder-head">
-        <span className="filter-builder-title">{t('webhooks.filters.title')}</span>
-        <span className="filter-builder-hint">{t('webhooks.filters.hint')}</span>
+        <span className="filter-builder-title">{title ?? t('webhooks.filters.title')}</span>
+        <span className="filter-builder-hint">{hint ?? t('webhooks.filters.hint')}</span>
       </div>
 
       {conditions.map((condition, index) => {
@@ -272,6 +310,7 @@ export function FilterBuilder({ filters, onChange, chats }: FilterBuilderProps) 
                   value={Array.isArray(condition.value) ? (condition.value as string[]) : []}
                   onChange={next => updateAt(index, { value: next })}
                   chats={chats}
+                  setTextsLeft={setTextsLeft}
                 />
               )}
 

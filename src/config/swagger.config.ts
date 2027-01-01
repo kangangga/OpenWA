@@ -32,6 +32,10 @@ export const PUBLIC_PATHS = [
   '/api/ingress/{pluginId}/{instanceId}/{path}',
 ];
 
+// Single @Public() operations on paths that also host authenticated methods.
+// Clearing only the named method preserves the global X-API-Key requirement on sibling methods.
+export const PUBLIC_OPERATIONS = [{ path: '/api/auth/session', method: 'delete' }] as const;
+
 const HTTP_METHODS = ['get', 'post', 'put', 'delete', 'patch', 'options', 'head', 'trace', 'search'] as const;
 
 type PathItem = Record<string, { security?: unknown } | undefined>;
@@ -95,6 +99,11 @@ export function exemptPublicOperations(document: OpenAPIObject): OpenAPIObject {
       if (op) op.security = [];
     }
   }
+  for (const { path, method } of PUBLIC_OPERATIONS) {
+    const item = document.paths?.[path] as PathItem | undefined;
+    const op = item?.[method];
+    if (op) op.security = [];
+  }
   return document;
 }
 
@@ -120,23 +129,57 @@ const ERROR_RESPONSE: SchemaObject = {
     code: {
       type: 'string',
       description:
-        'A stable machine-readable reason, on some errors only: SESSION_NAME_TEARDOWN_PENDING (409), ' +
+        'A stable machine-readable reason, on some errors only: SESSION_NAME_TEARDOWN_PENDING, ' +
+        'SESSION_CREDENTIALS_ON_OTHER_NODE and SESSION_CREDENTIALS_SUPERSEDED (409), ' +
         'SESSION_STOP_INCOMPLETE, SESSION_LOGOUT_INCOMPLETE and SESSION_FORCE_KILL_INCOMPLETE (502), ' +
         'SEND_PACING_LIMITED (429), ' +
         'ENGINE_PAGE_ERROR (500, whatsapp-web.js: WhatsApp Web threw inside the page during a send or status post), ' +
-        'IMPORT_ALREADY_RUNNING, EXPORT_IN_PROGRESS, IMPORT_WOULD_ORPHAN_ENGINES and IMPORT_NESTED_TRANSACTION (409), ' +
+        'ENGINE_PAGE_RELOADING (409, whatsapp-web.js: WhatsApp Web is reloading its page; the request is safe to repeat, except that a repeated channel delete or unsubscription that the first attempt had already applied answers 403), ' +
+        'IMPORT_ALREADY_RUNNING, EXPORT_IN_PROGRESS, IMPORT_WOULD_ORPHAN_ENGINES, IMPORT_NESTED_TRANSACTION, ' +
+        'IMPORT_SESSION_DELETE_RUNNING, ' +
+        'RESTART_DATABASE_NOT_STARTED and RESTART_ALREADY_RUNNING (409), ' +
+        'IMPORT_TOO_LARGE (413), ' +
+        'EXPORT_STOPPED and IMPORT_STOPPED (503), EXPORT_NO_ROOM_FOR_SNAPSHOT (507), ' +
         'IDEMPOTENCY_KEY_INVALID (400), IDEMPOTENCY_KEY_REUSED (422), ' +
         'IDEMPOTENCY_KEY_IN_PROGRESS and IDEMPOTENCY_OUTCOME_UNKNOWN (409), ' +
-        'POLL_OPTION_NOT_FOUND (400, whatsapp-web.js vote-poll).',
+        'ALBUM_PARTIALLY_SENT (409, send-album: the album failed after its header went out; do not resend it whole), ' +
+        'POLL_OPTION_NOT_FOUND (400, vote-poll), ' +
+        'NO_MEDIA (400), MEDIA_GONE (404) and REFUSED_BY_SETTING (422), when the file of a message is fetched.',
+    },
+    reason: {
+      type: 'string',
+      description:
+        'With SEND_PACING_LIMITED: the send pacing rule that refused the send, daily_cap, cold_daily_cap, ' +
+        'breaker_open, quiet_hours, min_gap or hourly_cap. Later releases can add rules.',
     },
     retryAfterSeconds: {
       type: 'integer',
-      description: 'With SEND_PACING_LIMITED: seconds until the session accepts sends again.',
+      description:
+        'With SEND_PACING_LIMITED: seconds until the session accepts sends again. ' +
+        'With ENGINE_PAGE_RELOADING: the interval, in seconds, to ask again at until the page is back.',
+    },
+    albumId: {
+      type: 'string',
+      description: "With ALBUM_PARTIALLY_SENT: the album's id, which every photo that went out carries as album.id.",
+    },
+    sent: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['index', 'messageId'],
+        properties: { index: { type: 'integer' }, messageId: { type: 'string' } },
+      },
+      description:
+        'With ALBUM_PARTIALLY_SENT: the photos that went out, by their place in the request. The failed one may have too.',
     },
     validOptions: {
       type: 'array',
       items: { type: 'string' },
       description: 'With POLL_OPTION_NOT_FOUND: the option texts the poll offers.',
+    },
+    setting: {
+      type: 'string',
+      description: 'With REFUSED_BY_SETTING: the environment variable that refuses the request.',
     },
     pageError: {
       type: 'object',
@@ -152,7 +195,8 @@ const ERROR_RESPONSE: SchemaObject = {
 };
 
 /** The auth guard's 403, answered before any handler runs. */
-const AUTH_FORBIDDEN = "API key's role, session or chat scope, or IP allow-list does not allow this operation";
+const AUTH_FORBIDDEN =
+  "API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation";
 
 /**
  * Give every API-key operation its auth refusals, a 400 when it takes a body (the JSON parser and the
@@ -217,15 +261,17 @@ export function createSwaggerConfig(): Omit<OpenAPIObject, 'paths'> {
           'body would be admitted on its compressed size and then inflated past the memory it is ' +
           'meant to bound. Send the body uncompressed.\n' +
           '- `413 Payload Too Large`: the declared `Content-Length` is more than the gateway could ' +
-          'hold in flight for this caller even when idle. The body is not read; retrying it unchanged ' +
-          'cannot succeed.\n' +
+          'hold in flight for this caller even when idle, exceeds `Number.MAX_SAFE_INTEGER`, or is ' +
+          'non-canonical/unparseable without `Transfer-Encoding`. The body is not read; retrying it ' +
+          'unchanged cannot succeed.\n' +
           '- `503 Service Unavailable` with `Retry-After` — the gateway already has too much ' +
           'request body data in flight (the body is not read; retry after the given delay), or, without ' +
           '`Retry-After`, shutdown teardown has begun: every route except `/api/health` and ' +
           '`/api/health/*` then answers it with `Connection: close`.\n\n' +
           'Every operation that takes an API key can also answer `429 Too Many Requests` (the per-IP ' +
-          'rate-limit windows; with send pacing on, a send can also be refused with `code: ' +
-          'SEND_PACING_LIMITED` and `retryAfterSeconds`) and `500 Internal Server Error` (an ' +
+          'rate-limit windows; with send pacing, a minimum gap, an hourly cap or quiet hours set, a send can also be ' +
+          'refused with `code: ' +
+          'SEND_PACING_LIMITED`, the refusing rule in `reason`, and `retryAfterSeconds`) and `500 Internal Server Error` (an ' +
           'unexpected failure, or `code: ENGINE_PAGE_ERROR` when WhatsApp Web threw inside the page ' +
           'during a whatsapp-web.js send or status post). Error bodies follow the `ErrorResponse` schema.',
       )
@@ -268,6 +314,8 @@ export function createSwaggerConfig(): Omit<OpenAPIObject, 'paths'> {
       .addTag('audit', 'Audit log')
       .addTag('metrics', 'Prometheus metrics')
       .addTag('health', 'Health check endpoints')
+      .addTag('automation', 'Automation rules (auto-reply)')
+      .addTag('media', 'Media conversion')
       // ORDER MATTERS. Swagger UI resolves "Try it" against servers[0], substituting the variable
       // defaults — it does not consider the origin the page was served from. A templated server
       // alone therefore aimed every request at `http://localhost:2785`, so on any deployment that

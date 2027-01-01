@@ -43,8 +43,11 @@ describe('bulk media variable cleanup', () => {
       { saveOutgoingMessage: () => Promise.resolve() } as unknown as MessageService,
       hooks,
       {
+        handOver: (_: string, send: () => unknown) => send(),
+        batchWaitMs: () => 0,
         assertSendAllowed: () => Promise.resolve(),
         recordSendFailure: () => undefined,
+        assertOutsideQuietHours: () => undefined,
         recordSendSuccess: () => undefined,
       } as unknown as SendPacingService,
     );

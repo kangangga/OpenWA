@@ -9,7 +9,14 @@ import { PluginLoaderService, PluginType } from '../core/plugins';
 import { BaileysMessageStoreService } from './adapters/baileys-message-store.service';
 import { LidMappingStoreService } from './identity/lid-mapping-store.service';
 import { ChatStateStoreService } from './adapters/baileys-chat-state-store.service';
-import { baileysAuthDir, wwjsAuthDir } from './auth-dir-paths';
+import type { StoredChatPreviewService } from './adapters/baileys-stored-chat-previews.service';
+import type { BaileysPlugin } from './builtin/baileys';
+import {
+  baileysAuthDir,
+  OPENWA_WWEBJS_PAIRED_MARKER,
+  OPENWA_WWEBJS_UNPAIRED_MARKER,
+  wwjsAuthDir,
+} from './auth-dir-paths';
 
 describe('EngineFactory', () => {
   // The auth-dir key is Session.id (#1597), so the on-disk assertions below use a UUID and build the
@@ -189,6 +196,33 @@ describe('EngineFactory', () => {
     expect(registeredIds).toContain('baileys');
   });
 
+  it('gives the baileys engine the stored chat previews it lists after a restart', async () => {
+    const registerBuiltInPlugin = jest.fn();
+    const pluginLoader = {
+      registerBuiltInPlugin,
+      enablePlugin: jest.fn().mockResolvedValue(undefined),
+      getPlugin: jest.fn(),
+    } as unknown as PluginLoaderService;
+    const storedChatPreviews = { latestPerChat: jest.fn() } as unknown as StoredChatPreviewService;
+
+    await new EngineFactory(
+      buildConfigService(),
+      pluginLoader,
+      buildMessageStore(),
+      buildLidStore(),
+      buildChatStateStore(),
+      storedChatPreviews,
+    ).onModuleInit();
+
+    const [, plugin] = registerBuiltInPlugin.mock.calls.find(
+      call => (call as [{ id: string }])[0].id === 'baileys',
+    ) as [unknown, BaileysPlugin];
+    const engine = plugin.createEngine({ sessionId: SESSION_ID, dbSessionId: SESSION_ID, authDir: '/nonexistent' });
+    expect((engine as unknown as { config: { storedChatPreviews: unknown } }).config.storedChatPreviews).toBe(
+      storedChatPreviews,
+    );
+  });
+
   describe('create() with no usable engine plugin', () => {
     let tmpRoot: string;
     beforeEach(() => {
@@ -366,6 +400,96 @@ describe('EngineFactory', () => {
       await expect(factory.purgeSessionData('never-linked')).resolves.toBeUndefined();
     });
 
+    // A profile relocated onto another volume is a symlink. The purge removes the link and never follows it,
+    // so the WhatsApp login stays at the target, and the operator has to be told that instead of "purged".
+    describe('with an auth directory that is a symlink', () => {
+      type Logged = Record<'log' | 'warn', (message: string, meta?: Record<string, unknown>) => void>;
+      const spiesOn = (factory: EngineFactory) => {
+        const logger = (factory as unknown as { logger: Logged }).logger;
+        return { log: jest.spyOn(logger, 'log'), warn: jest.spyOn(logger, 'warn') };
+      };
+      const purged = (log: ReturnType<typeof spiesOn>['log']): unknown[] =>
+        log.mock.calls.filter(([message]) => message === 'Purged session auth directory').map(([, meta]) => meta?.dir);
+      const volume = () => path.join(tmpRoot, 'other-volume', SESSION_ID);
+      const withLogin = (target: string): void => {
+        fs.mkdirSync(target, { recursive: true });
+        fs.writeFileSync(path.join(target, 'creds.json'), '{}');
+      };
+      const linkWarning = (dir: string, target: string): unknown =>
+        expect.objectContaining({ action: 'engine_purge_link', sessionId: SESSION_ID, dir, target });
+
+      it('removes the link, keeps the login at its target and says so, while a real directory is purged as before', async () => {
+        const { factory, wwjsDir, baileysDir } = buildBothDirFactory('baileys');
+        withLogin(volume());
+        fs.mkdirSync(path.dirname(baileysDir), { recursive: true });
+        fs.symlinkSync(volume(), baileysDir);
+        fs.mkdirSync(wwjsDir, { recursive: true });
+        const { log, warn } = spiesOn(factory);
+
+        await factory.purgeSessionData(SESSION_ID);
+
+        expect(() => fs.lstatSync(baileysDir)).toThrow(/ENOENT/);
+        expect(fs.existsSync(path.join(volume(), 'creds.json'))).toBe(true);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(expect.any(String), linkWarning(baileysDir, volume()));
+        expect(purged(log)).toEqual([wwjsDir]);
+        expect(fs.existsSync(wwjsDir)).toBe(false);
+      });
+
+      it('names the absolute target of a link written relative to its own directory', async () => {
+        const { factory, baileysDir } = buildBothDirFactory('baileys');
+        withLogin(volume());
+        fs.mkdirSync(path.dirname(baileysDir), { recursive: true });
+        fs.symlinkSync(path.join('..', 'other-volume', SESSION_ID), baileysDir);
+        const { warn } = spiesOn(factory);
+
+        await factory.purgeSessionData(SESSION_ID);
+
+        expect(warn).toHaveBeenCalledWith(expect.any(String), linkWarning(baileysDir, volume()));
+        expect(fs.existsSync(path.join(volume(), 'creds.json'))).toBe(true);
+      });
+
+      it('removes a link whose target is gone, without failing', async () => {
+        const { factory, wwjsDir } = buildBothDirFactory('baileys');
+        fs.mkdirSync(path.dirname(wwjsDir), { recursive: true });
+        fs.symlinkSync(volume(), wwjsDir);
+        const { warn } = spiesOn(factory);
+
+        await expect(factory.purgeSessionData(SESSION_ID)).resolves.toBeUndefined();
+
+        expect(() => fs.lstatSync(wwjsDir)).toThrow(/ENOENT/);
+        expect(warn).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(expect.any(String), linkWarning(wwjsDir, volume()));
+      });
+
+      it('says so for a legacy name-keyed directory that is a link', async () => {
+        const { factory } = buildBothDirFactory('baileys');
+        const legacy = baileysAuthDir(path.join(tmpRoot, 'baileys'), 'alice');
+        withLogin(volume());
+        fs.mkdirSync(path.dirname(legacy), { recursive: true });
+        fs.symlinkSync(volume(), legacy);
+        const { warn } = spiesOn(factory);
+
+        await factory.purgeSessionData(SESSION_ID, 'alice');
+
+        expect(() => fs.lstatSync(legacy)).toThrow(/ENOENT/);
+        expect(warn).toHaveBeenCalledWith(expect.any(String), linkWarning(legacy, volume()));
+        expect(fs.existsSync(path.join(volume(), 'creds.json'))).toBe(true);
+      });
+
+      it('logs no warning when only one engine has a directory, and none when neither does', async () => {
+        const { factory, baileysDir } = buildBothDirFactory('baileys');
+        const { warn } = spiesOn(factory);
+        await factory.purgeSessionData('never-linked');
+        fs.mkdirSync(baileysDir, { recursive: true });
+
+        await factory.purgeSessionData(SESSION_ID);
+
+        expect(warn).not.toHaveBeenCalled();
+        expect(fs.existsSync(baileysDir)).toBe(false);
+      });
+    });
+
     // The boot migration keeps a legacy name-keyed directory it could not rename (an open profile, or
     // a conflict with an id-keyed one). Delete has to take it too, or a complete WhatsApp login stays
     // on the volume, and in every backup, after the session is gone.
@@ -436,6 +560,348 @@ describe('EngineFactory', () => {
       await factory.purgeSessionData(SESSION_ID, '../baileys-evil');
 
       expect(fs.existsSync(sibling)).toBe(true);
+    });
+
+    it('drains in-flight Baileys auth-store writes before removing the auth directory', async () => {
+      const { useAtomicMultiFileAuthState } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('./adapters/baileys-auth-store') as typeof import('./adapters/baileys-auth-store');
+      const realBaileys = jest.requireActual<typeof import('@whiskeysockets/baileys')>('@whiskeysockets/baileys');
+      const { factory } = buildBothDirFactory('baileys');
+      const baileysDir = baileysAuthDir(path.join(tmpRoot, 'baileys'), SESSION_ID);
+      const auth = await useAtomicMultiFileAuthState(
+        baileysDir,
+        {
+          initAuthCreds: () => ({ me: { id: '628999:1@s.whatsapp.net' } }) as never,
+          BufferJSON: realBaileys.BufferJSON,
+          proto: realBaileys.proto,
+        },
+        { warn: jest.fn(), error: jest.fn() },
+      );
+
+      const realRename = fs.promises.rename.bind(fs.promises);
+      let releaseRename!: () => void;
+      let renameReached!: () => void;
+      const atRename = new Promise<void>(resolve => {
+        renameReached = resolve;
+      });
+      const renameSpy = jest.spyOn(fs.promises, 'rename').mockImplementationOnce(async (from, to) => {
+        renameReached();
+        await new Promise<void>(resolve => {
+          releaseRename = resolve;
+        });
+        return realRename(from, to);
+      });
+      const rmSpy = jest.spyOn(fs.promises, 'rm');
+
+      try {
+        const savePromise = auth.saveCreds();
+        await atRename;
+
+        const purgePromise = factory.purgeSessionData(SESSION_ID);
+        await new Promise(resolve => setImmediate(resolve));
+        expect(rmSpy).not.toHaveBeenCalledWith(baileysDir, expect.anything());
+
+        releaseRename();
+        await Promise.all([savePromise, purgePromise]);
+        expect(rmSpy).toHaveBeenCalledWith(baileysDir, {
+          recursive: true,
+          force: true,
+          maxRetries: 4,
+          retryDelay: 50,
+        });
+        expect(fs.existsSync(baileysDir)).toBe(false);
+      } finally {
+        renameSpy.mockRestore();
+        rmSpy.mockRestore();
+      }
+    });
+  });
+
+  describe('hasAuthCredentials', () => {
+    const noPluginLoader = () => ({ getPlugin: jest.fn() }) as unknown as PluginLoaderService;
+    let tmpRoot: string;
+
+    beforeEach(() => {
+      tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-has-creds-'));
+    });
+
+    afterEach(() => {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+
+    const buildCredsFactory = (engineType: string) => {
+      const sessionDataPath = path.join(tmpRoot, 'sessions');
+      const authDir = path.join(tmpRoot, 'baileys');
+      const factory = new EngineFactory(
+        buildConfigService({
+          'engine.type': engineType,
+          'engine.sessionDataPath': sessionDataPath,
+          'engine.baileys.authDir': authDir,
+        }),
+        noPluginLoader(),
+        buildMessageStore(),
+        buildLidStore(),
+        buildChatStateStore(),
+      );
+      return {
+        factory,
+        wwjsDir: wwjsAuthDir(sessionDataPath, SESSION_ID),
+        baileysDir: baileysAuthDir(authDir, SESSION_ID),
+      };
+    };
+
+    it('returns false for an unsafe session key', () => {
+      const { factory } = buildCredsFactory('baileys');
+      expect(factory.hasAuthCredentials('../escape')).toBe(false);
+      expect(factory.hasAuthCredentials('a/b')).toBe(false);
+    });
+
+    it('baileys: returns false when the directory is absent, empty, or creds.json is empty/non-file', () => {
+      const { factory, baileysDir } = buildCredsFactory('baileys');
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(false);
+
+      fs.mkdirSync(baileysDir, { recursive: true });
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(false);
+
+      fs.writeFileSync(path.join(baileysDir, 'creds.json'), '');
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(false);
+
+      fs.rmSync(path.join(baileysDir, 'creds.json'));
+      fs.mkdirSync(path.join(baileysDir, 'creds.json'));
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(false);
+    });
+
+    it('baileys: returns true only when creds.json holds linked me.id and account (including via symlink)', () => {
+      const { factory, baileysDir } = buildCredsFactory('baileys');
+      fs.mkdirSync(baileysDir, { recursive: true });
+      fs.writeFileSync(path.join(baileysDir, 'creds.json'), '{"me":{"id":"628111"},"account":{}}');
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(true);
+
+      const linkedTarget = path.join(tmpRoot, 'linked-volume', 'sess-link');
+      fs.mkdirSync(linkedTarget, { recursive: true });
+      fs.writeFileSync(path.join(linkedTarget, 'creds.json'), '{"me":{"id":"628222"},"account":{}}');
+      fs.symlinkSync(linkedTarget, baileysAuthDir(path.join(tmpRoot, 'baileys'), 'sess-link'));
+      expect(factory.hasAuthCredentials('sess-link')).toBe(true);
+    });
+
+    it.each<[string, string]>([
+      ['unpaired creds without me/account', '{"noiseKey":{},"registered":false}'],
+      ['pairing-code-only creds with me but no account', '{"me":{"id":"628111"}}'],
+      ['creds with null account', '{"me":{"id":"628111"},"account":null}'],
+      ['creds with blank me.id', '{"me":{"id":"   "},"account":{}}'],
+      ['JSON array', '[]'],
+      ['JSON null', 'null'],
+      ['corrupt JSON', '{corrupt'],
+    ])('baileys: returns false for %s', (_label, content) => {
+      const { factory, baileysDir } = buildCredsFactory('baileys');
+      fs.mkdirSync(baileysDir, { recursive: true });
+      fs.writeFileSync(path.join(baileysDir, 'creds.json'), content);
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(false);
+    });
+
+    it('baileys: returns false when creds.json exceeds the safe read size cap', () => {
+      const { factory, baileysDir } = buildCredsFactory('baileys');
+      fs.mkdirSync(baileysDir, { recursive: true });
+      const credsPath = path.join(baileysDir, 'creds.json');
+      const prefix = '{"me":{"id":"628111"},"account":{},"pad":"';
+      const suffix = '"}';
+      const padLen = 2 * 1024 * 1024 + 16;
+      fs.writeFileSync(credsPath, prefix + 'a'.repeat(padLen) + suffix);
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(false);
+    });
+
+    it('whatsapp-web.js: distinguishes fresh/unpaired, paired, and legacy pre-marker profiles', () => {
+      const { factory, wwjsDir } = buildCredsFactory('whatsapp-web.js');
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(false);
+
+      fs.mkdirSync(wwjsDir, { recursive: true });
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(false);
+
+      // Legacy pre-marker directory populated by Chromium without either marker stays true.
+      fs.mkdirSync(path.join(wwjsDir, 'Default'), { recursive: true });
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(true);
+
+      // An unpaired marker alongside Chromium's Default/ profile returns false.
+      fs.writeFileSync(path.join(wwjsDir, OPENWA_WWEBJS_UNPAIRED_MARKER), '');
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(false);
+
+      // Once paired marker is present, returns true.
+      fs.writeFileSync(path.join(wwjsDir, OPENWA_WWEBJS_PAIRED_MARKER), '');
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(true);
+
+      // Removing unpaired marker while paired marker remains still returns true.
+      fs.rmSync(path.join(wwjsDir, OPENWA_WWEBJS_UNPAIRED_MARKER));
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(true);
+    });
+
+    it('does not cross-match auth dirs differing only in case', () => {
+      const { factory } = buildCredsFactory('baileys');
+      const lower = baileysAuthDir(path.join(tmpRoot, 'baileys'), 'alice');
+      fs.mkdirSync(lower, { recursive: true });
+      fs.writeFileSync(path.join(lower, 'creds.json'), '{"me":{"id":"628111"},"account":{}}');
+
+      expect(factory.hasAuthCredentials('alice')).toBe(true);
+      expect(factory.hasAuthCredentials('Alice')).toBe(false);
+    });
+
+    it('returns true for custom out-of-tree engine plugins whose credential layout is plugin-managed', () => {
+      const { factory } = buildCredsFactory('custom-cloud-engine');
+      expect(factory.hasAuthCredentials(SESSION_ID)).toBe(true);
+    });
+  });
+
+  describe('credentialFingerprint', () => {
+    const buildCredsFactory = (engineType: string) => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'openwa-fp-'));
+      const sessionDataPath = path.join(tmpRoot, 'sessions');
+      const authDir = path.join(tmpRoot, 'baileys');
+      const config = buildConfigService({
+        'engine.type': engineType,
+        'engine.sessionDataPath': sessionDataPath,
+        'engine.baileys.authDir': authDir,
+      });
+      const pluginLoader = {
+        getPlugin: jest.fn(),
+        getPluginsByType: jest.fn().mockReturnValue([]),
+      } as unknown as PluginLoaderService;
+      const factory = new EngineFactory(
+        config,
+        pluginLoader,
+        buildMessageStore(),
+        buildLidStore(),
+        buildChatStateStore(),
+      );
+      return {
+        tmpRoot,
+        factory,
+        wwjsDir: wwjsAuthDir(sessionDataPath, SESSION_ID),
+        baileysDir: baileysAuthDir(authDir, SESSION_ID),
+      };
+    };
+
+    it('baileys: derives a stable 64-hex SHA-256 fingerprint from signedIdentityKey.public and differs across key pairs', () => {
+      const { tmpRoot, factory, baileysDir } = buildCredsFactory('baileys');
+      try {
+        fs.mkdirSync(baileysDir, { recursive: true });
+        const key1 = Buffer.alloc(32, 1).toString('base64');
+        const key2 = Buffer.alloc(32, 2).toString('base64');
+        fs.writeFileSync(
+          path.join(baileysDir, 'creds.json'),
+          JSON.stringify({
+            me: { id: '628111:1@s.whatsapp.net' },
+            account: {},
+            signedIdentityKey: { public: { type: 'Buffer', data: key1 } },
+          }),
+        );
+        const fp1 = (factory as unknown as { credentialFingerprint(id: string): string | null }).credentialFingerprint(
+          SESSION_ID,
+        );
+        expect(fp1).toMatch(/^[0-9a-f]{64}$/);
+
+        // Rewriting the same key produces the exact same fingerprint.
+        fs.writeFileSync(
+          path.join(baileysDir, 'creds.json'),
+          JSON.stringify({
+            me: { id: '628111:1@s.whatsapp.net' },
+            account: {},
+            signedIdentityKey: { public: { type: 'Buffer', data: key1 } },
+            extra: 1,
+          }),
+        );
+        expect(
+          (factory as unknown as { credentialFingerprint(id: string): string | null }).credentialFingerprint(
+            SESSION_ID,
+          ),
+        ).toBe(fp1);
+
+        // A distinct key produces a distinct fingerprint.
+        fs.writeFileSync(
+          path.join(baileysDir, 'creds.json'),
+          JSON.stringify({
+            me: { id: '628111:2@s.whatsapp.net' },
+            account: {},
+            signedIdentityKey: { public: { type: 'Buffer', data: key2 } },
+          }),
+        );
+        const fp2 = (factory as unknown as { credentialFingerprint(id: string): string | null }).credentialFingerprint(
+          SESSION_ID,
+        );
+        expect(fp2).toMatch(/^[0-9a-f]{64}$/);
+        expect(fp2).not.toBe(fp1);
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('whatsapp-web.js: hashes a token in .openwa-paired, returns empty string for empty or absent marker, and returns null on read error', () => {
+      const { tmpRoot, factory, wwjsDir } = buildCredsFactory('whatsapp-web.js');
+      try {
+        fs.mkdirSync(path.join(wwjsDir, 'Default'), { recursive: true });
+        const readFp = () =>
+          (factory as unknown as { credentialFingerprint(id: string): string | null }).credentialFingerprint(
+            SESSION_ID,
+          );
+
+        // Absent marker (legacy profile): empty string.
+        expect(readFp()).toBe('');
+
+        // Empty marker: empty string.
+        fs.writeFileSync(path.join(wwjsDir, OPENWA_WWEBJS_PAIRED_MARKER), '');
+        expect(readFp()).toBe('');
+
+        // Token marker: 64-hex SHA-256 hash.
+        fs.writeFileSync(path.join(wwjsDir, OPENWA_WWEBJS_PAIRED_MARKER), 'tok-123\n');
+        const fp = readFp();
+        expect(fp).toMatch(/^[0-9a-f]{64}$/);
+
+        // Read error on marker: null.
+        const readSpy = jest.spyOn(fs, 'readFileSync').mockImplementationOnce(() => {
+          throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
+        });
+        expect(readFp()).toBeNull();
+        readSpy.mockRestore();
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('whatsapp-web.js: derives distinct fingerprints for two distinct pairing tokens across credential dirs', () => {
+      const { tmpRoot, factory } = buildCredsFactory('whatsapp-web.js');
+      try {
+        const sessionDataPath = (factory as unknown as { sessionDataPath(): string }).sessionDataPath();
+        const sessA = '00000000-0000-4000-8000-0000000000a1';
+        const sessB = '00000000-0000-4000-8000-0000000000b2';
+        const dirA = wwjsAuthDir(sessionDataPath, sessA);
+        const dirB = wwjsAuthDir(sessionDataPath, sessB);
+        fs.mkdirSync(dirA, { recursive: true });
+        fs.mkdirSync(dirB, { recursive: true });
+        fs.writeFileSync(path.join(dirA, OPENWA_WWEBJS_PAIRED_MARKER), 'token-alpha\n');
+        fs.writeFileSync(path.join(dirB, OPENWA_WWEBJS_PAIRED_MARKER), 'token-beta\n');
+
+        const readFp = (id: string) =>
+          (factory as unknown as { credentialFingerprint(id: string): string | null }).credentialFingerprint(id);
+        const fpA = readFp(sessA);
+        const fpB = readFp(sessB);
+        expect(fpA).toMatch(/^[0-9a-f]{64}$/);
+        expect(fpB).toMatch(/^[0-9a-f]{64}$/);
+        expect(fpA).not.toBe(fpB);
+        expect(readFp(sessA)).toBe(fpA);
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    });
+
+    it('returns null for custom engines or unsafe session keys', () => {
+      const { tmpRoot, factory } = buildCredsFactory('custom-cloud-engine');
+      try {
+        const readFp = (id: string) =>
+          (factory as unknown as { credentialFingerprint(id: string): string | null }).credentialFingerprint(id);
+        expect(readFp(SESSION_ID)).toBeNull();
+        expect(readFp('../escape')).toBeNull();
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
     });
   });
 });

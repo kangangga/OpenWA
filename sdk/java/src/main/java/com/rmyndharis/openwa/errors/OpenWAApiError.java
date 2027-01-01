@@ -3,6 +3,9 @@ package com.rmyndharis.openwa.errors;
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -23,13 +26,16 @@ import java.util.stream.StreamSupport;
  * subclass.
  */
 public class OpenWAApiError extends OpenWAError {
+    private static final long serialVersionUID = 1L;
     private static final Gson GSON = new Gson();
 
     private final int status;
-    private final Object body;
+    // A Gson element is not Serializable: writeObject writes a JSON body as its text, readObject parses it back.
+    private transient Object body;
     private final String errorKind;
     private final Map<String, List<String>> headers;
     private final String code;
+    private final String reason;
     private final Long retryAfterSeconds;
 
     public OpenWAApiError(String message, int status, Object body, String errorKind) {
@@ -54,10 +60,8 @@ public class OpenWAApiError extends OpenWAError {
         }
         this.headers = Collections.unmodifiableMap(copy);
         JsonObject fields = body instanceof JsonObject obj ? obj : new JsonObject();
-        JsonElement codeEl = fields.get("code");
-        this.code = codeEl != null && codeEl.isJsonPrimitive() && codeEl.getAsJsonPrimitive().isString()
-            ? codeEl.getAsString()
-            : null;
+        this.code = text(fields.get("code"));
+        this.reason = text(fields.get("reason"));
         this.retryAfterSeconds = retryAfter(fields.get("retryAfterSeconds"), header(this.headers, "Retry-After"));
     }
 
@@ -82,6 +86,16 @@ public class OpenWAApiError extends OpenWAError {
     }
 
     /**
+     * The body's {@code reason}: with {@code SEND_PACING_LIMITED}, the rule that refused the send
+     * ({@code daily_cap}, {@code cold_daily_cap}, {@code breaker_open}, {@code quiet_hours}, {@code min_gap}
+     * or {@code hourly_cap}; later gateways can add rules). {@code null} on every other error and from a
+     * gateway that does not send it.
+     */
+    public String reason() {
+        return reason;
+    }
+
+    /**
      * Seconds to wait before retrying: the body's {@code retryAfterSeconds} when present, else the
      * {@code Retry-After} header (seconds or an HTTP date), else {@code null}. A body value beyond the
      * range of a {@code long} reads as {@code Long.MAX_VALUE}; a header of more than 18 digits, or a
@@ -94,6 +108,10 @@ public class OpenWAApiError extends OpenWAError {
     /** The response headers (empty when the error did not come from a response). */
     public Map<String, List<String>> headers() {
         return headers;
+    }
+
+    private static String text(JsonElement el) {
+        return el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isString() ? el.getAsString() : null;
     }
 
     private static String header(Map<String, List<String>> headers, String name) {
@@ -199,5 +217,19 @@ public class OpenWAApiError extends OpenWAError {
             case 503 -> new OpenWAServiceUnavailableError(message, status, body, errorKind, headers);
             default -> new OpenWAApiError(message, status, body, errorKind, headers);
         };
+    }
+
+    private void writeObject(ObjectOutputStream out) throws IOException {
+        out.defaultWriteObject();
+        boolean json = body instanceof JsonElement;
+        out.writeBoolean(json);
+        out.writeObject(json ? body.toString() : body);
+    }
+
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+        in.defaultReadObject();
+        boolean json = in.readBoolean();
+        Object value = in.readObject();
+        body = json ? GSON.fromJson((String) value, JsonElement.class) : value;
     }
 }

@@ -3,11 +3,13 @@ import { DataSource, Repository } from 'typeorm';
 import { Message, MessageDirection } from './entities/message.entity';
 import { BatchStatus, MessageBatch } from './entities/message-batch.entity';
 import {
+  DAILY_MESSAGE_RETENTION_JITTER_MS,
   MessageRetentionService,
   resolveMessageRetentionCutoff,
   resolveMessageRetentionDays,
 } from './message-retention.service';
 import { AddMessagesFts1782400000000 } from '../../database/migrations/1782400000000-AddMessagesFts';
+import { SHUTDOWN_MAINTENANCE_WAIT_MS } from '../../common/services/shutdown-budget';
 
 describe('resolveMessageRetentionDays', () => {
   it.each([
@@ -78,7 +80,7 @@ describe('MessageRetentionService against a real database', () => {
   });
 
   afterEach(async () => {
-    service.onModuleDestroy();
+    await service.onModuleDestroy();
     jest.restoreAllMocks();
     if (prev === undefined) delete process.env.MESSAGE_RETENTION_DAYS;
     else process.env.MESSAGE_RETENTION_DAYS = prev;
@@ -130,6 +132,47 @@ describe('MessageRetentionService against a real database', () => {
 
     expect(await messages.count()).toBe(0);
     expect(del).toHaveBeenCalledTimes(3); // 500 + 500 + 203
+  });
+
+  // SQLite resolves every statement of a pass within the same turn and the awaits between them are microtasks, so a
+  // run that does not give the event loop up holds the process, requests and sockets included, from its first
+  // statement to its last (7.4 s for 100,000 expired messages with the full-text trigger).
+  it('gives up the event loop between statements, so a timer fires between any two of them', async () => {
+    process.env.MESSAGE_RETENTION_DAYS = '30';
+    await addMessages(1203, daysAgo(60));
+    const log: Array<'statement' | 'tick'> = [];
+    const remove = messages.delete.bind(messages) as (ids: string[]) => Promise<unknown>;
+    jest.spyOn(messages, 'delete').mockImplementation(((ids: string[]) => {
+      log.push('statement');
+      return remove(ids);
+    }) as never);
+    const timer = setInterval(() => log.push('tick'), 1);
+
+    try {
+      await service.prune(NOW);
+    } finally {
+      clearInterval(timer);
+    }
+
+    const statements = log.flatMap((entry, index) => (entry === 'statement' ? [index] : []));
+    expect(statements).toHaveLength(3);
+    for (let i = 1; i < statements.length; i++) {
+      expect(log.slice(statements[i - 1], statements[i])).toContain('tick');
+    }
+  });
+
+  it('ends a run between statements once the service is destroyed', async () => {
+    process.env.MESSAGE_RETENTION_DAYS = '30';
+    await addMessages(1203, daysAgo(60));
+    const remove = messages.delete.bind(messages) as (ids: string[]) => Promise<unknown>;
+    jest.spyOn(messages, 'delete').mockImplementationOnce(((ids: string[]) => {
+      void service.onModuleDestroy();
+      return remove(ids);
+    }) as never);
+
+    expect((await service.prune(NOW)).messages).toBe(500);
+
+    expect(await messages.count()).toBe(703);
   });
 
   it('prunes finished batches past the window but never a pending or processing one', async () => {
@@ -202,6 +245,7 @@ describe('MessageRetentionService against a real database', () => {
 
   it('runs at startup, then daily on an unref-ed timer that destroy clears', () => {
     process.env.MESSAGE_RETENTION_DAYS = '30';
+    jest.spyOn(Math, 'random').mockReturnValue(0);
     const prune = jest.spyOn(service, 'prune').mockResolvedValue({ messages: 0, batches: 0 });
     const unref = jest.fn();
     const interval = jest
@@ -214,7 +258,7 @@ describe('MessageRetentionService against a real database', () => {
     expect(prune).toHaveBeenCalledTimes(1);
     expect(interval).toHaveBeenCalledWith(expect.any(Function), DAY_MS);
     expect(unref).toHaveBeenCalled();
-    service.onModuleDestroy();
+    void service.onModuleDestroy();
     expect(clear).toHaveBeenCalled();
   });
 
@@ -224,6 +268,7 @@ describe('MessageRetentionService against a real database', () => {
    */
   it('runs again a minute later while a run keeps hitting its cap, then waits a day', async () => {
     process.env.MESSAGE_RETENTION_DAYS = '30';
+    jest.spyOn(Math, 'random').mockReturnValue(0);
     jest.useFakeTimers();
     try {
       const prune = jest
@@ -257,7 +302,7 @@ describe('MessageRetentionService against a real database', () => {
 
       service.onModuleInit();
       await jest.advanceTimersByTimeAsync(0);
-      service.onModuleDestroy();
+      await service.onModuleDestroy();
       await jest.advanceTimersByTimeAsync(60_000);
 
       expect(prune).toHaveBeenCalledTimes(1);
@@ -274,5 +319,87 @@ describe('MessageRetentionService against a real database', () => {
 
     expect(first.messages + second.messages).toBe(2);
     expect(Math.min(first.messages, second.messages)).toBe(0);
+  });
+
+  it('awaits an in-flight prune during onModuleDestroy and refuses prune calls after destroy', async () => {
+    process.env.MESSAGE_RETENTION_DAYS = '30';
+    await addMessages(1203, daysAgo(60));
+    const remove = messages.delete.bind(messages) as (ids: string[]) => Promise<unknown>;
+    let releaseBatch!: () => void;
+    const batchGate = new Promise<void>(resolve => (releaseBatch = resolve));
+    let enteredBatch!: () => void;
+    const onBatch = new Promise<void>(resolve => (enteredBatch = resolve));
+
+    jest.spyOn(messages, 'delete').mockImplementationOnce((async (ids: string[]) => {
+      enteredBatch();
+      await batchGate;
+      return remove(ids);
+    }) as never);
+
+    const pruneP = service.prune(NOW);
+    await onBatch;
+
+    let destroyed = false;
+    const destroyP = Promise.resolve(service.onModuleDestroy()).then(() => {
+      destroyed = true;
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(destroyed).toBe(false);
+
+    releaseBatch();
+    await destroyP;
+    expect(destroyed).toBe(true);
+    expect((await pruneP).messages).toBe(500);
+    expect(await messages.count()).toBe(703);
+
+    // After destroy, new prune() calls must be a no-op.
+    const findSpy = jest.spyOn(messages, 'find');
+    expect(await service.prune(NOW)).toEqual({ messages: 0, batches: 0 });
+    expect(findSpy).not.toHaveBeenCalled();
+  });
+
+  it('adds randomized jitter to the daily retention interval across replicas', () => {
+    process.env.MESSAGE_RETENTION_DAYS = '30';
+    jest.spyOn(service, 'prune').mockResolvedValue({ messages: 0, batches: 0 });
+    jest.spyOn(Math, 'random').mockReturnValue(0.25);
+    const interval = jest
+      .spyOn(global, 'setInterval')
+      .mockReturnValue({ unref: jest.fn() } as unknown as ReturnType<typeof setInterval>);
+
+    service.onModuleInit();
+
+    expect(interval).toHaveBeenCalledWith(
+      expect.any(Function),
+      DAY_MS + Math.floor(0.25 * DAILY_MESSAGE_RETENTION_JITTER_MS),
+    );
+  });
+
+  it('bounds onModuleDestroy wait to SHUTDOWN_MAINTENANCE_WAIT_MS when a prune hangs', async () => {
+    process.env.MESSAGE_RETENTION_DAYS = '30';
+    const hangingFind = jest.fn(() => new Promise<Message[]>(() => undefined));
+    const fakeRepo = {
+      find: hangingFind,
+      manager: { connection: { options: { type: 'better-sqlite3', database: ':memory:' } } },
+    };
+    const hangingSvc = new MessageRetentionService(fakeRepo as never, fakeRepo as never);
+
+    void hangingSvc.prune(NOW);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(hangingFind).toHaveBeenCalledTimes(1);
+
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] });
+    try {
+      let destroyed = false;
+      const destroyP = hangingSvc.onModuleDestroy().then(() => {
+        destroyed = true;
+      });
+      await jest.advanceTimersByTimeAsync(SHUTDOWN_MAINTENANCE_WAIT_MS - 1);
+      expect(destroyed).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      await destroyP;
+      expect(destroyed).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

@@ -1,5 +1,5 @@
 import { DataSource } from 'typeorm';
-import { Message } from '../message/entities/message.entity';
+import { Message, REQUESTED_ROW } from '../message/entities/message.entity';
 import { KeyedMutationQueue } from '../../common/utils/keyed-mutation-queue';
 import type { LoggerService } from '../../common/services/logger.service';
 import type { EventsGateway } from '../events/events.gateway';
@@ -72,6 +72,7 @@ describe('an allowed edit whose update changes no row', () => {
   let repository: ReturnType<DataSource['getRepository']>;
   let emitMessageEdited: jest.Mock;
   let dispatch: jest.Mock;
+  let changeMessageCopies: jest.Mock;
   let projector: MessageMutationProjector;
 
   const edit = {
@@ -112,10 +113,11 @@ describe('an allowed edit whose update changes no row', () => {
     repository = db.getRepository(Message);
     emitMessageEdited = jest.fn();
     dispatch = jest.fn().mockResolvedValue(undefined);
+    changeMessageCopies = jest.fn().mockResolvedValue(undefined);
     projector = new MessageMutationProjector(
       repository as never,
       { emitMessageEdited } as unknown as EventsGateway,
-      { dispatch } as unknown as WebhookService,
+      { dispatch, changeMessageCopies } as unknown as WebhookService,
       new KeyedMutationQueue(),
       { error: jest.fn(), warn: jest.fn() } as unknown as LoggerService,
     );
@@ -150,6 +152,22 @@ describe('an allowed edit whose update changes no row', () => {
     const row = await repository.findOneByOrFail({ waMessageId: 'WA1' });
     expect(row.body).toBe('fixed typo');
     expect(row.metadata).toEqual({ quotedMessage: { id: 'WA0', body: 'earlier' } });
+    expect(changeMessageCopies).not.toHaveBeenCalled();
+  });
+
+  // The message's own delivery is still to be written onto such a row, with the text from before the edit.
+  it('marks a row that a request wrote with the text already, and hands the text to the deliveries kept', async () => {
+    await seed({ metadata: { quotedMessage: { id: 'WA0', body: 'earlier' } } });
+    await repository.update({ waMessageId: 'WA1' }, { engineRef: () => REQUESTED_ROW });
+    projector.applyMessageEditQueued('s1', edit);
+    await settle();
+
+    announced();
+    const row = await repository.findOneByOrFail({ waMessageId: 'WA1' });
+    expect(row.metadata).toEqual({ quotedMessage: { id: 'WA0', body: 'earlier' }, edited: true });
+    expect(changeMessageCopies.mock.calls).toEqual([
+      ['s1', 'WA1', { kind: 'rewrite', body: 'fixed typo' }, expect.any(Function)],
+    ]);
   });
 
   // The UPDATE already skips a revoked row; the announcement must skip it too, or consumers that received
@@ -164,5 +182,35 @@ describe('an allowed edit whose update changes no row', () => {
     expect(row.body).toBe('');
     expect(emitMessageEdited).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('schema-qualifies lid_mappings in writeTarget NOT EXISTS predicate on PostgreSQL custom schemas', async () => {
+    const pgRepo = {
+      manager: { connection: { options: { type: 'postgres', schema: 'custom_data' } } },
+    };
+    const pgProjector = new MessageMutationProjector(
+      pgRepo as never,
+      { emitMessageEdited: jest.fn() } as unknown as EventsGateway,
+      { dispatch: jest.fn() } as unknown as WebhookService,
+      new KeyedMutationQueue(),
+      { error: jest.fn(), warn: jest.fn() } as unknown as LoggerService,
+    );
+    const target = await pgProjector.writeTarget(
+      's1',
+      'WA-REV',
+      {
+        kind: 'revoke',
+        chatId: '120363@g.us',
+        fromMe: false,
+        admin: false,
+        author: '628111@c.us',
+      },
+      { exists: false, reason: null },
+    );
+    const authorOpt = target?.author as unknown as {
+      _value: Array<{ _type?: string; _getSql?: (alias: string) => string }>;
+    };
+    const rawClause = authorOpt?._value?.find(v => v?._type === 'raw')?._getSql?.('"Message"."author"');
+    expect(rawClause).toContain('FROM "custom_data"."lid_mappings" "paired"');
   });
 });

@@ -1,4 +1,4 @@
-import { Fragment, useState, useEffect, useRef } from 'react';
+import { Fragment, useState, useEffect, useLayoutEffect, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Trans, useTranslation } from 'react-i18next';
 import {
@@ -15,10 +15,18 @@ import {
   Upload,
 } from 'lucide-react';
 import { API_BASE_URL, infraApi, type SavedConfig, type SaveConfigPayload } from '../services/api';
+import { formatFileSize } from '../utils/bulkMedia';
 import { copyToClipboard } from '../utils/clipboard';
 import { CONTAINER_OF, namesBundledContainer, sameHost } from '../utils/bundledHost';
+import { wordRequestError } from '../utils/timeoutText';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
-import { useInfraStatusQuery, useInfraConfigQuery, useEnginesQuery, useCurrentEngineQuery } from '../hooks/queries';
+import {
+  useInfraStatusQuery,
+  useInfraConfigQuery,
+  useStorageFileCountQuery,
+  useEnginesQuery,
+  useCurrentEngineQuery,
+} from '../hooks/queries';
 import { savedBuiltIn, useInfraConfigForm } from '../hooks/useInfraConfigForm';
 import { useConfigSave } from '../hooks/useConfigSave';
 import { useRestartFlow } from '../hooks/useRestartFlow';
@@ -77,14 +85,44 @@ function writtenHost(profile: string, sent: SaveConfigPayload): string | undefin
 }
 
 export function Infrastructure() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   useDocumentTitle(t('infrastructure.title'));
   const toast = useToast();
   const { data: infraStatus, isLoading: loading } = useInfraStatusQuery();
   const { data: savedConfig, isLoading: configLoading } = useInfraConfigQuery();
+  // The files are never counted on S3: that lists the whole bucket, in requests that are billed.
+  const storesLocally = infraStatus?.storage.type === 'local';
+  const { data: storedFiles } = useStorageFileCountQuery(storesLocally);
   const { data: engines = [] } = useEnginesQuery();
   const { data: currentEngineData } = useCurrentEngineQuery();
   const currentEngine = currentEngineData?.engineType ?? '';
+  const footerRef = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const footer = footerRef.current;
+    const stack = document.querySelector<HTMLElement>('.toast-container');
+    if (!footer || !stack) return;
+    const reserveSpace = () => {
+      const stackRect = stack.getBoundingClientRect();
+      const action = footer.querySelector('button')?.getBoundingClientRect();
+      const overlaps =
+        toast.toasts.length > 0 &&
+        action &&
+        action.bottom > stackRect.top &&
+        action.top < stackRect.bottom &&
+        action.right > stackRect.left &&
+        action.left < stackRect.right;
+      footer.style.setProperty(
+        '--toast-stack-height',
+        toast.toasts.length ? `${window.innerHeight - stackRect.top}px` : '0px',
+      );
+      // Extra scroll space alone would leave an already visible action under a newly added toast.
+      if (overlaps) footer.scrollIntoView({ block: 'end' });
+    };
+    reserveSpace();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(reserveSpace);
+    observer?.observe(stack);
+    return () => observer?.disconnect();
+  }, [loading, configLoading, infraStatus, savedConfig, toast.toasts.length]);
 
   const configForm = useInfraConfigForm(infraStatus, savedConfig);
   const queryClient = useQueryClient();
@@ -96,6 +134,7 @@ export function Infrastructure() {
   }, [savedConfig]);
   const restartFlow = useRestartFlow();
   const dataBackup = useDataBackup();
+  const [includePluginSecrets, setIncludePluginSecrets] = useState(false);
   const exportButtonRef = useRef<HTMLButtonElement | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const restartBackupButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -211,7 +250,8 @@ export function Infrastructure() {
       // one the page reads back, or takes from what the save sent when that read fails. It asks for (and names) the
       // containers whose datastore is switched off, then those neither host reaches, and none whose host it cannot
       // tell, so the dialog lists what the server stops. The form is seeded once, so the refetch keeps any edit in
-      // progress.
+      // progress. A read still out was sent before the save.
+      void queryClient.cancelQueries({ queryKey: ['infra', 'config'] });
       const saved = await queryClient
         .fetchQuery({ queryKey: ['infra', 'config'], queryFn: infraApi.getConfig, staleTime: 0 })
         .catch(() => undefined);
@@ -246,6 +286,16 @@ export function Infrastructure() {
     },
   });
 
+  const saveButtonRef = useRef<HTMLButtonElement>(null);
+  const restoreSaveFocus = useRef(false);
+  useEffect(() => {
+    if (configSave.saving || restartFlow.showRestartModal || !restoreSaveFocus.current) return;
+    restoreSaveFocus.current = false;
+    if (document.activeElement === null || document.activeElement === document.body) {
+      saveButtonRef.current?.focus({ preventScroll: true });
+    }
+  }, [configSave.saving, restartFlow.showRestartModal]);
+
   const [queueStats, setQueueStats] = useState({
     webhooks: { pending: 0, completed: 0, failed: 0 } as QueueStats,
   });
@@ -266,6 +316,16 @@ export function Infrastructure() {
       <div>
         <strong>{t('infrastructure.migration.backupTitle')}</strong>
         <small>{t('infrastructure.migration.backupHint')}</small>
+        <label className="data-migration-secrets-optin">
+          <input
+            type="checkbox"
+            checked={includePluginSecrets}
+            onChange={e => setIncludePluginSecrets(e.target.checked)}
+            disabled={dataBackup.migrating}
+          />
+          <span>{t('infrastructure.migration.includePluginSecrets')}</span>
+        </label>
+        <small className="data-migration-secrets-hint">{t('infrastructure.migration.includePluginSecretsHint')}</small>
       </div>
       <div className="data-migration-actions">
         <button
@@ -273,7 +333,7 @@ export function Infrastructure() {
           className="btn-secondary btn-sm"
           onClick={() => {
             backupFocusRef.current = 'export';
-            void dataBackup.exportBackup();
+            void dataBackup.exportBackup(includePluginSecrets);
           }}
           disabled={dataBackup.migrating}
         >
@@ -446,6 +506,22 @@ export function Infrastructure() {
               <small>{t('infrastructure.database.postgresDesc')}</small>
             </label>
           </div>
+
+          {/* The database in use, whichever one is selected above. */}
+          {infraStatus.database.sizeBytes !== undefined && (
+            <>
+              <p className="muted-hint">
+                {t('infrastructure.database.sizeOnDisk', { size: formatFileSize(infraStatus.database.sizeBytes) })}
+              </p>
+              {infraStatus.database.reclaimableBytes !== undefined && (
+                <p className="muted-hint">
+                  {t('infrastructure.database.freeSpaceNote', {
+                    size: formatFileSize(infraStatus.database.reclaimableBytes),
+                  })}
+                </p>
+              )}
+            </>
+          )}
 
           {configForm.dbConfig.type === 'postgres' && (
             <>
@@ -655,8 +731,9 @@ export function Infrastructure() {
             ))}
           </div>
 
-          {/* The WhatsApp Web build sessions request as their pin, distinct from the library version above (#488).
-              A page can still run another build; each session logs the one it runs at ready. */}
+          {/* The WhatsApp Web build the gateway resolves for sessions to pin, distinct from the library version above
+              (#488). A session whose pinned page cannot be downloaded or written starts unpinned, and a page can
+              still run another build; each session logs the one it runs at ready. */}
           {infraStatus?.engine.webVersion !== undefined && (
             <p className="engine-web-version">
               {t('infrastructure.engine.webVersion')}:{' '}
@@ -885,7 +962,7 @@ export function Infrastructure() {
                               t('infrastructure.redis.bullMqUrlCopied'),
                               t('infrastructure.redis.bullMqUrlHint'),
                             );
-                          }
+                          } else toast.error(t('common.copyFailed'));
                         });
                       }}
                     >
@@ -1059,6 +1136,16 @@ export function Infrastructure() {
               </>
             )}
           </div>
+
+          {/* Last in the card: the count can take seconds, and nothing above it moves when it arrives. */}
+          {storesLocally && storedFiles && (
+            <p className="muted-hint">
+              {t('infrastructure.storage.storedFiles', {
+                files: storedFiles.count.toLocaleString(i18n.resolvedLanguage),
+                size: formatFileSize(storedFiles.sizeBytes),
+              })}
+            </p>
+          )}
         </section>
       </div>
 
@@ -1113,7 +1200,7 @@ export function Infrastructure() {
                         className="btn-secondary btn-sm"
                         onClick={() => {
                           backupFocusRef.current = 'restart-export';
-                          void dataBackup.exportBackup();
+                          void dataBackup.exportBackup(includePluginSecrets);
                         }}
                         disabled={dataBackup.migrating}
                       >
@@ -1188,7 +1275,11 @@ export function Infrastructure() {
 
           {restartFlow.restartStatus === 'error' && (
             <>
-              <p className="restart-error-msg">{restartFlow.restartError ?? t('infrastructure.restart.errorMsg')}</p>
+              <p className="restart-error-msg">
+                {restartFlow.restartError
+                  ? wordRequestError(restartFlow.restartError, t)
+                  : t('infrastructure.restart.errorMsg')}
+              </p>
               {restartWarningBox}
               <button className="btn-primary" onClick={() => window.location.reload()}>
                 {t('infrastructure.restart.reload')}
@@ -1198,8 +1289,16 @@ export function Infrastructure() {
         </Modal>
       )}
 
-      <footer className="page-footer">
-        <button className="btn-primary large" onClick={configSave.saveConfig} disabled={configSave.saving}>
+      <footer ref={footerRef} className="page-footer">
+        <button
+          ref={saveButtonRef}
+          className="btn-primary large"
+          onClick={event => {
+            restoreSaveFocus.current = document.activeElement === event.currentTarget;
+            void configSave.saveConfig();
+          }}
+          disabled={configSave.saving}
+        >
           {configSave.saving ? <Loader2 className="animate-spin" size={20} /> : <Save size={20} />}
           {configSave.saving ? t('infrastructure.saving') : t('infrastructure.saveConfig')}
         </button>

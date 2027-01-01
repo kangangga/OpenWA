@@ -5,7 +5,8 @@ import { ChatSummaryDto } from '../session/dto/chat-summary.dto';
 import { LabelService } from './label.service';
 import { AddLabelDto } from './dto/add-label.dto';
 import { UpsertLabelDto } from './dto/upsert-label.dto';
-import { ChatScoped, CurrentApiKey, RequireRole } from '../auth/decorators/auth.decorators';
+import { Capability, ChatScoped, CurrentApiKey, RequireRole } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { type ApiKey, ApiKeyRole } from '../auth/entities/api-key.entity';
 import { ChatScopeService } from '../auth/chat-scope.service';
 import {
@@ -22,6 +23,7 @@ export class LabelController {
     private readonly chatScope: ChatScopeService,
   ) {}
 
+  @Capability(ApiKeyCapability.LABELS_READ)
   @Get()
   @ApiOperation({ summary: 'Get all labels (WhatsApp Business only)' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -36,13 +38,14 @@ export class LabelController {
   @ApiResponse({
     status: 503,
     description:
-      'The whatsapp-web.js page connection died mid-read, so nothing could be read. Retry once the ' +
-      'session is ready again.',
+      'The whatsapp-web.js page connection died mid-read, or WhatsApp Web did not answer within the ' +
+      'protocol timeout, so nothing could be read. Retry shortly.',
   })
   async findAll(@Param('sessionId') sessionId: string) {
     return this.labelService.getLabels(sessionId);
   }
 
+  @Capability(ApiKeyCapability.LABELS_READ)
   @Get(':labelId')
   @ApiOperation({ summary: 'Get a specific label by ID' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -55,14 +58,16 @@ export class LabelController {
   @ApiResponse({
     status: 503,
     description:
-      'The whatsapp-web.js page connection died mid-read, so nothing could be read. Retry once the ' +
-      'session is ready again.',
+      'The whatsapp-web.js page connection died mid-read, or WhatsApp Web did not answer within the ' +
+      'protocol timeout, so nothing could be read. Retry shortly.',
   })
   async findOne(@Param('sessionId') sessionId: string, @Param('labelId') labelId: string) {
     return this.labelService.getLabelById(sessionId, labelId);
   }
 
   @ChatScoped('filtered')
+  // Each row carries the chat's last message, as the session chat list does, so the route needs what that list needs.
+  @Capability(ApiKeyCapability.LABELS_READ, ApiKeyCapability.CHATS_READ, ApiKeyCapability.MESSAGES_READ)
   @Get(':labelId/chats')
   @ApiOperation({
     summary: 'Get every chat carrying a label',
@@ -91,6 +96,7 @@ export class LabelController {
     return this.chatScope.filter(apiKey, await this.labelService.getChatsByLabel(sessionId, labelId), c => c.id);
   }
 
+  @Capability(ApiKeyCapability.LABELS_WRITE)
   @Put(':labelId')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -107,7 +113,12 @@ export class LabelController {
   })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiParam({ name: 'labelId', description: 'Label ID — caller-chosen' })
-  @ApiBody({ type: UpsertLabelDto })
+  @ApiBody({
+    type: UpsertLabelDto,
+    examples: {
+      whole: { summary: 'Every field: the write replaces the whole label', value: { name: 'VIP customer', color: 3 } },
+    },
+  })
   @ApiResponse({ status: 200, description: 'Label created or updated', type: LabelAckResponseDto })
   @ApiResponse({ status: 400, description: 'Session not started, or validation failed' })
   @ApiResponse({ status: 501, description: 'The active engine cannot edit labels (whatsapp-web.js)' })
@@ -127,6 +138,7 @@ export class LabelController {
     return { success: true };
   }
 
+  @Capability(ApiKeyCapability.LABELS_WRITE)
   @Delete(':labelId')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -157,42 +169,40 @@ export class LabelController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.LABELS_READ)
   @Get('chat/:chatId')
   @ApiOperation({ summary: 'Get labels for a specific chat' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiParam({ name: 'chatId', description: 'Chat ID' })
-  @ApiResponse({ status: 200, description: 'List of labels for the chat', type: [LabelDto] })
+  @ApiResponse({
+    status: 200,
+    description: 'Labels of the chat, none for a number the session has no chat with',
+    type: [LabelDto],
+  })
   @ApiResponse({ status: 400, description: 'Session not started' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 501, description: ENGINE_NOT_SUPPORTED_501 })
   @ApiResponse({
     status: 503,
     description:
-      'The whatsapp-web.js page connection died mid-read, so nothing could be read. Retry once the ' +
-      'session is ready again.',
+      'The whatsapp-web.js page connection died mid-read, or WhatsApp Web did not answer within the ' +
+      'protocol timeout, so nothing could be read. Retry shortly.',
   })
   async getChatLabels(@Param('sessionId') sessionId: string, @Param('chatId') chatId: string) {
     return this.labelService.getChatLabels(sessionId, chatId);
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.LABELS_WRITE)
   @Post('chat/:chatId')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Add a label to a chat' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiParam({ name: 'chatId', description: 'Chat ID' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      properties: {
-        labelId: { type: 'string', description: 'Label ID to add' },
-      },
-      required: ['labelId'],
-    },
-  })
+  @ApiBody({ type: AddLabelDto })
   @ApiResponse({ status: 200, description: 'Label added to chat', type: LabelAckResponseDto })
-  @ApiResponse({ status: 400, description: 'Session not started, or validation failed' })
+  @ApiResponse({ status: 400, description: 'Session not started, validation failed, or a malformed chat id' })
   @ApiResponse({
     status: 404,
     description:
@@ -207,7 +217,8 @@ export class LabelController {
     status: 503,
     description:
       'WhatsApp did not answer within the request budget. The change may or may not have been applied — ' +
-      'the gateway stopped waiting for a confirmation that never came.',
+      'the gateway stopped waiting for a confirmation that never came. On whatsapp-web.js, also when WhatsApp Web ' +
+      "did not store the change: the chat's labels are unchanged.",
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   async addLabelToChat(
@@ -220,6 +231,7 @@ export class LabelController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.LABELS_WRITE)
   @Delete('chat/:chatId/:labelId')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Remove a label from a chat' })
@@ -227,7 +239,7 @@ export class LabelController {
   @ApiParam({ name: 'chatId', description: 'Chat ID' })
   @ApiParam({ name: 'labelId', description: 'Label ID to remove' })
   @ApiResponse({ status: 200, description: 'Label removed from chat', type: LabelAckResponseDto })
-  @ApiResponse({ status: 400, description: 'Session not started' })
+  @ApiResponse({ status: 400, description: 'Session not started, or a malformed chat id' })
   @ApiResponse({
     status: 404,
     description: 'The chat does not exist on this session, so nothing was written (whatsapp-web.js)',
@@ -240,7 +252,8 @@ export class LabelController {
     status: 503,
     description:
       'WhatsApp did not answer within the request budget. The change may or may not have been applied — ' +
-      'the gateway stopped waiting for a confirmation that never came.',
+      'the gateway stopped waiting for a confirmation that never came. On whatsapp-web.js, also when WhatsApp Web ' +
+      "did not store the change: the chat's labels are unchanged.",
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   async removeLabelFromChat(

@@ -1,6 +1,7 @@
 import type { WAMessage } from '@whiskeysockets/baileys';
 import type { LidMappingStore } from '../identity/lid-mapping-store.service';
 import type { ChatStateStore } from '../adapters/baileys-chat-state-store.service';
+import type { StoredChatPreviewSource } from '../adapters/baileys-stored-chat-previews.service';
 
 /**
  * Persistence boundary for the Baileys engine's message store. The adapter depends on this narrow
@@ -10,9 +11,10 @@ export interface BaileysMessageStore {
   /**
    * Persist a message (idempotent on the same id) so it can be referenced by reply/forward/react/delete.
    * A read of the id issued any time after this is called waits for the write, so the message is
-   * readable from the moment its write starts.
+   * readable from the moment its write starts. `createdAt` dates a copy written back later as when it was first
+   * written (now by default).
    */
-  put(sessionId: string, msg: WAMessage): Promise<void>;
+  put(sessionId: string, msg: WAMessage, createdAt?: Date): Promise<void>;
   /** Look up a previously-seen message by its id, or null. */
   getMessage(sessionId: string, messageId: string): Promise<WAMessage | null>;
   /**
@@ -31,7 +33,10 @@ export interface BaileysMessageStore {
    */
   remove(sessionId: string, messageId: string, shouldRemove: (stored: WAMessage) => boolean): Promise<void>;
   /** Remove all stored messages for a session (called on logout). */
-  clearSession(sessionId: string): Promise<void>;
+  /** Delete a session's stored messages, or (`before`, an unlink) those written up to that time. */
+  clearSession(sessionId: string, before?: Date): Promise<void>;
+  /** Read a session's messages written up to `upTo` as absent until clearSession deletes them. */
+  hideUpTo?(sessionId: string, upTo: Date): void;
 }
 
 /**
@@ -50,8 +55,10 @@ export interface BaileysAdapterConfig {
   messageStore?: BaileysMessageStore;
   /** Persisted, cross-session lid->phone resolution table. Backs lid resolution beyond the in-memory map. */
   lidMappingStore?: LidMappingStore;
-  /** Persisted per-session mute/archive/pin, so those chat fields survive a reconnect Baileys cannot resync. */
+  /** Persisted per-session mute/archive/pin and unread count, which survive a reconnect Baileys cannot resync. */
   chatStateStore?: ChatStateStore;
+  /** The newest stored message per chat, read once per engine to list the chats a new engine starts without. */
+  storedChatPreviews?: StoredChatPreviewSource;
 }
 
 /**

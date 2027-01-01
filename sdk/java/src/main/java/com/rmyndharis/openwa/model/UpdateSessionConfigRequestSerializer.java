@@ -35,6 +35,35 @@ public final class UpdateSessionConfigRequestSerializer implements JsonSerialize
         } else if (src.reconnectBaseDelay() != null) {
             out.addProperty("reconnectBaseDelay", src.reconnectBaseDelay());
         }
+        if (src.clearLinkPreview()) {
+            out.add("linkPreview", null);
+        } else if (src.linkPreview() != null) {
+            out.addProperty("linkPreview", src.linkPreview());
+        }
+        if (src.clearQuietHours()) {
+            out.add("quietHours", null);
+        } else if (src.disableQuietHours()) {
+            out.addProperty("quietHours", false);
+        } else if (src.quietHours() != null) {
+            // Built by hand: this Gson serialises nulls, and the server refuses an explicit null timeZone.
+            JsonObject window = new JsonObject();
+            window.addProperty("start", src.quietHours().start());
+            window.addProperty("end", src.quietHours().end());
+            if (src.quietHours().timeZone() != null) {
+                window.addProperty("timeZone", src.quietHours().timeZone());
+            }
+            out.add("quietHours", window);
+        }
+        if (src.clearMinGapMs()) {
+            out.add("minGapMs", null);
+        } else if (src.minGapMs() != null) {
+            out.addProperty("minGapMs", src.minGapMs());
+        }
+        if (src.clearMaxPerHour()) {
+            out.add("maxPerHour", null);
+        } else if (src.maxPerHour() != null) {
+            out.addProperty("maxPerHour", src.maxPerHour());
+        }
         return out;
     }
 }

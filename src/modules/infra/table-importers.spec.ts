@@ -1,4 +1,8 @@
-import { TABLE_IMPORTERS } from './table-importers';
+import {
+  TABLE_IMPORTERS,
+  deduplicateArchivedIntegrationFailures,
+  deduplicateArchivedWebhookFailures,
+} from './table-importers';
 
 /**
  * The sessions importer is the one restore path that writes a value later used to build an on-disk
@@ -45,6 +49,19 @@ describe('sessions table importer: desiredState', () => {
   it('restores a row without the field, or with an unknown value, as eligible (NULL)', () => {
     expect(mapped({})[12]).toBeNull();
     expect(mapped({ desiredState: 'bogus' })[12]).toBeNull();
+  });
+
+  it('clamps >100-code-point ZWJ emoji pushName to 100 Unicode code points without splitting surrogate pairs', () => {
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    const zwjLong = '\u0000' + '👨‍👩‍👧‍👦'.repeat(20);
+    const clamped = mapped({ pushName: zwjLong })[4] as string;
+    expect(clamped).not.toContain('\u0000');
+    expect(Array.from(clamped)).toHaveLength(100);
+    expect(clamped).not.toMatch(loneSurrogate);
+
+    // 60 astral emojis have 120 UTF-16 code units but only 60 code points, so none are dropped.
+    const sixtyEmojis = '😀'.repeat(60);
+    expect(mapped({ pushName: sixtyEmojis })[4]).toBe(sixtyEmojis);
   });
 });
 
@@ -179,17 +196,42 @@ describe('table importers: NUL in free text', () => {
     TABLE_IMPORTERS.find(importer => importer.key === key)!.map(row as never);
 
   it.each([
-    ['sessions', { id: 's1', name: 'my-bot', pushName: nul }, [4]],
-    ['messages', { id: 'm1', chatId: nul, chatName: nul, body: nul, mediaMimetype: nul }, [4, 8, 16]],
+    ['sessions', { id: 's1', name: 'my-bot', pushName: nul, config: nul, proxyUrl: nul, proxyType: nul }, [4, 5, 6, 7]],
+    [
+      'webhooks',
+      { id: 'wh1', sessionId: 's1', url: nul, events: nul, secret: nul, headers: nul, filters: nul },
+      [2, 3, 4, 5, 6],
+    ],
+    [
+      'messages',
+      { id: 'm1', chatId: nul, chatName: nul, body: nul, metadata: nul, mediaPath: nul, mediaMimetype: nul },
+      [4, 8, 12, 15, 16],
+    ],
+    ['messageBatches', { id: 'b1', messages: nul, options: nul, progress: nul, results: nul }, [4, 5, 6, 7]],
+    ['baileysStoredMessages', { id: 'bsm1', sessionId: 's1', waMessageId: 'w1', serializedMessage: nul }, [3]],
+    ['pluginInstances', { id: 'pi1', secret: nul, verifyToken: nul, config: nul }, [4, 5, 6]],
+    ['conversationMappings', { id: 'cm1', metadata: nul }, [7]],
+    ['ingressEvents', { id: 'ie1', payload: nul }, [5]],
+    ['webhookDeliveryFailures', { id: 'wf1', url: nul, lastError: nul }, [4, 9]],
+    ['webhookOutboxEvents', { id: 'ob1', payload: nul }, [6]],
+    ['integrationDeliveryFailures', { id: 'df1', lastError: nul, payload: nul }, [7, 8]],
     [
       'statusUpdates',
-      { id: 'su1', contactJid: nul, contactName: nul, contactPushName: nul, caption: nul, mediaMimetype: nul },
-      [3, 4, 7, 9],
+      {
+        id: 'su1',
+        contactJid: nul,
+        contactName: nul,
+        contactPushName: nul,
+        caption: nul,
+        mediaPath: nul,
+        mediaMimetype: nul,
+        omitReason: nul,
+        backgroundColor: nul,
+      },
+      [3, 4, 7, 8, 9, 11, 12],
     ],
-    ['webhookDeliveryFailures', { id: 'wf1', lastError: nul }, [9]],
-    ['integrationDeliveryFailures', { id: 'df1', lastError: nul }, [7]],
     ['templates', { id: 't1', name: nul, body: nul, header: nul, footer: nul }, [2, 3, 4, 5]],
-    ['automationRules', { id: 'r1', name: nul, replyText: nul }, [2, 5]],
+    ['automationRules', { id: 'r1', name: nul, conditions: nul, replyText: nul }, [2, 4, 5]],
   ])('drops it from the %s text columns', (key, row, columns) => {
     const params = mapped(key, row);
     columns.forEach(index => expect(params[index]).toBe('ab'));
@@ -198,6 +240,11 @@ describe('table importers: NUL in free text', () => {
   it('keeps it in a lookup column', () => {
     expect(mapped('messages', { id: 'm1', chatId: nul })[3]).toBe(nul);
     expect(mapped('statusUpdates', { id: 'su1', contactJid: nul })[2]).toBe(nul);
+    expect(mapped('baileysStoredMessages', { id: nul, sessionId: nul, waMessageId: nul }).slice(0, 3)).toEqual([
+      nul,
+      nul,
+      nul,
+    ]);
   });
 });
 
@@ -227,5 +274,217 @@ describe('table importers: JSON text that does not parse', () => {
     for (const value of ['{}', '[]', 'null', '{"maxReconnectAttempts":3}', { a: 1 }, null, undefined]) {
       expect(skip(key, { ...row, [column]: value })).toBeNull();
     }
+  });
+});
+
+describe('pluginInstances table importer: redacted secret and verifyToken handling', () => {
+  const pluginInstances = TABLE_IMPORTERS.find(importer => importer.key === 'pluginInstances')!;
+  const baseRow = {
+    id: 'chatwoot:acct1',
+    pluginId: 'chatwoot',
+    instanceId: 'acct1',
+    sessionScope: 's1',
+    secret: 'hmac-secret',
+    verifyToken: 'vt-1',
+    config: { baseUrl: 'https://x' },
+    enabled: true,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  it.each([undefined, null, '', '   ', '***', ' *** ', '***\n'])(
+    'regenerates secret and disables instance when secret is %j',
+    secret => {
+      const params = pluginInstances.map({ ...baseRow, secret } as never);
+      expect(typeof params[4]).toBe('string');
+      expect(params[4]).toMatch(/^[0-9a-f]{64}$/);
+      expect(params[4]).not.toBe('***');
+      expect(params[7]).toBe(false);
+    },
+  );
+
+  it('stores null when verifyToken is absent or the mask sentinel (including whitespace-padded)', () => {
+    expect(pluginInstances.map({ ...baseRow, verifyToken: undefined } as never)[5]).toBeNull();
+    expect(pluginInstances.map({ ...baseRow, verifyToken: '***' } as never)[5]).toBeNull();
+    expect(pluginInstances.map({ ...baseRow, verifyToken: ' *** ' } as never)[5]).toBeNull();
+    expect(pluginInstances.map({ ...baseRow, verifyToken: '***\n' } as never)[5]).toBeNull();
+    expect(pluginInstances.map({ ...baseRow, verifyToken: 'real-token' } as never)[5]).toBe('real-token');
+  });
+
+  it('keeps plaintext secret and enabled flag when a non-redacted secret is provided', () => {
+    const params = pluginInstances.map(baseRow as never);
+    expect(params[4]).toBe('hmac-secret');
+    expect(params[7]).toBe(true);
+  });
+});
+
+describe('deduplicateArchivedWebhookFailures', () => {
+  const row = (overrides: Record<string, unknown>) => ({
+    id: 'wf-1',
+    webhookId: 'wh-1',
+    sessionId: 's1',
+    event: 'message.received',
+    url: 'https://example.com/hook',
+    statusCode: 500,
+    attempts: 3,
+    lastError: 'HTTP 500',
+    payload: '{"event":"message.received"}',
+    idempotencyKey: 's1:wa-msg-1',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  });
+
+  it('preserves Note-to-Self terminal failures sharing (webhookId, idempotencyKey) across distinct events', () => {
+    const sent = row({ id: 'wf-sent', event: 'message.sent', payload: '{"event":"message.sent"}' });
+    const received = row({ id: 'wf-recv', event: 'message.received', payload: '{"event":"message.received"}' });
+    const kept = deduplicateArchivedWebhookFailures([sent, received] as never);
+    expect(kept.map(r => r.id)).toEqual(['wf-sent', 'wf-recv']);
+  });
+
+  it('still deduplicates terminal failures matching (webhookId, idempotencyKey, event)', () => {
+    const olderWithoutPayload = row({ id: 'wf-1', attempts: 2, payload: null, createdAt: '2026-01-01T00:00:00.000Z' });
+    const newerWithPayload = row({
+      id: 'wf-2',
+      attempts: 3,
+      payload: '{"ok":1}',
+      createdAt: '2026-01-01T00:01:00.000Z',
+    });
+    const kept = deduplicateArchivedWebhookFailures([olderWithoutPayload, newerWithPayload] as never);
+    expect(kept.map(r => r.id)).toEqual(['wf-2']);
+  });
+
+  it('retains malformed webhook failure rows (non-integer/string/Infinity attempts, invalid createdAt, non-string fields) for rollback validation', () => {
+    const valid = row({ id: 'wf-valid', attempts: 3, createdAt: '2026-01-01T00:01:00.000Z' });
+    const badDate = row({ id: 'wf-bad-date', attempts: 1, createdAt: 'not-a-date' });
+    const floatAttempts = row({ id: 'wf-float', attempts: 1.5 });
+    const infAttempts = row({ id: 'wf-inf', attempts: Infinity });
+    const strAttempts = row({ id: 'wf-str', attempts: '2' });
+    const badErrorObj = row({ id: 'wf-obj', lastError: { bad: true } });
+
+    const kept = deduplicateArchivedWebhookFailures([
+      valid,
+      badDate,
+      floatAttempts,
+      infAttempts,
+      strAttempts,
+      badErrorObj,
+    ] as never);
+    expect(kept.map(r => r.id)).toEqual(['wf-valid', 'wf-bad-date', 'wf-float', 'wf-inf', 'wf-str', 'wf-obj']);
+  });
+});
+
+describe('deduplicateArchivedIntegrationFailures', () => {
+  const row = (overrides: Record<string, unknown>) => ({
+    id: 'df-1',
+    direction: 'ingress',
+    pluginId: 'chatwoot',
+    instanceId: 'acct-1',
+    deliveryId: 'dlv-1',
+    attempts: 2,
+    lastError: 'timeout',
+    payload: '{"body":"hi"}',
+    redriven: false,
+    claimedAt: null,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  });
+
+  it('keeps the preferred open unclaimed row matching 1793000000000 ranking (payload, attempts, UTC createdAt, id)', () => {
+    const noPayloadHighAttempts = row({
+      id: 'df-1',
+      payload: null,
+      attempts: 9,
+      createdAt: '2026-01-02T00:00:00.000Z',
+    });
+    const withPayloadLowerAttempts = row({
+      id: 'df-2',
+      payload: '{"ok":1}',
+      attempts: 1,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    const withPayloadHigherAttemptsOlder = row({
+      id: 'df-3',
+      payload: '{"ok":2}',
+      attempts: 3,
+      createdAt: '2026-01-01T00:00:00.000Z',
+    });
+    const withPayloadHigherAttemptsNewer = row({
+      id: 'df-4',
+      payload: '{"ok":3}',
+      attempts: 3,
+      createdAt: '2026-01-01T01:00:00.000Z',
+    });
+    const kept = deduplicateArchivedIntegrationFailures([
+      noPayloadHighAttempts,
+      withPayloadLowerAttempts,
+      withPayloadHigherAttemptsOlder,
+      withPayloadHigherAttemptsNewer,
+    ] as never);
+    expect(kept.map(r => r.id)).toEqual(['df-4']);
+  });
+
+  it('preserves redriven rows, distinct claimed rows, null deliveryId rows, and deduplicates claimed+unclaimed collisions on the same key', () => {
+    const open = row({ id: 'df-open' });
+    const dupOpen = row({ id: 'df-open-dup', payload: null });
+    const redriven = row({ id: 'df-redriven', redriven: true });
+    const redrivenNum = row({ id: 'df-redriven-1', redriven: 1 });
+    // Importer resets claimedAt to NULL on restore, so an open claimed row colliding on the same
+    // (direction, pluginId, instanceId, deliveryId) must be collapsed with the open row, while one
+    // on a distinct deliveryId survives.
+    const claimedCollision = row({
+      id: 'df-claimed-collision',
+      claimedAt: '2026-01-01T00:05:00.000Z',
+      payload: null,
+    });
+    const claimedDistinct = row({
+      id: 'df-claimed-distinct',
+      deliveryId: 'dlv-claimed-2',
+      claimedAt: '2026-01-01T00:05:00.000Z',
+    });
+    const noDelivery = row({ id: 'df-null', deliveryId: null });
+    const noDelivery2 = row({ id: 'df-null-2', deliveryId: null });
+    const otherDir = row({ id: 'df-egress', direction: 'egress' });
+    const kept = deduplicateArchivedIntegrationFailures([
+      open,
+      dupOpen,
+      redriven,
+      redrivenNum,
+      claimedCollision,
+      claimedDistinct,
+      noDelivery,
+      noDelivery2,
+      otherDir,
+    ] as never);
+    expect(kept.map(r => r.id)).toEqual([
+      'df-open',
+      'df-redriven',
+      'df-redriven-1',
+      'df-claimed-distinct',
+      'df-null',
+      'df-null-2',
+      'df-egress',
+    ]);
+  });
+
+  it('keeps malformed rows (null/non-boolean redriven, non-numeric attempts, bad createdAt) so restore validation catches them', () => {
+    const valid = row({ id: 'df-valid', attempts: 3 });
+    const nullRedriven = row({ id: 'df-null-redriven', redriven: null, attempts: 1 });
+    const stringRedriven = row({ id: 'df-str-redriven', redriven: 'false', attempts: 1 });
+    const badAttempts = row({ id: 'df-bad-attempts', attempts: 'one' });
+    const badDate = row({ id: 'df-bad-date', createdAt: 'not-a-date' });
+    const kept = deduplicateArchivedIntegrationFailures([
+      valid,
+      nullRedriven,
+      stringRedriven,
+      badAttempts,
+      badDate,
+    ] as never);
+    expect(kept.map(r => r.id)).toEqual([
+      'df-valid',
+      'df-null-redriven',
+      'df-str-redriven',
+      'df-bad-attempts',
+      'df-bad-date',
+    ]);
   });
 });

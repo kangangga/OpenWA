@@ -32,7 +32,7 @@
 
 | No  | Document                                                                 | Description                                                                        |
 | --- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| 01  | [Project Overview](./01-project-overview.md)                             | Vision, goals, scope, current status                                               |
+| 01  | [Project Overview](./01-project-overview.md)                             | Vision, goals, scope                                                               |
 | 02  | [Requirements Specification](./02-requirements-specification.md)         | Functional and non-functional requirements                                         |
 | 03  | [System Architecture](./03-system-architecture.md)                       | Architecture, modules, and runtime flows                                           |
 | 04  | [Security Design](./04-security-design.md)                               | Auth, rate limiting, and security controls                                         |
@@ -73,6 +73,7 @@
 | [Webhook Signature Verification](./examples/webhook-signature-verification.md) | Verify signed OpenWA webhook deliveries in Node.js and Python            |
 | [n8n Appointment Booking Workflow](./examples/n8n-appointment-booking.md)      | Build an appointment-booking flow with OpenWA and n8n                    |
 | [n8n to Discord Workflow](./examples/n8n/README.md)                            | Forward incoming WhatsApp messages to Discord with n8n's built-in nodes  |
+| [Grafana Dashboard](./examples/grafana/README.md)                              | Import a ready-made dashboard for the Prometheus metrics                 |
 
 ## Quick Start
 
@@ -127,12 +128,16 @@ OpenWA seeds a default API key on first run and writes it to:
 
 With Docker, read it with `docker exec openwa-api cat /app/data/.api-key`. The file has no trailing newline, so copy only the key.
 
-The startup log prints the full key only on the boot that created it; later boots show a masked prefix. By default a cryptographically
+The startup log prints a generated key in full only on the boot that created it, and never an `API_MASTER_KEY`; later boots show a masked prefix of a generated key. By default a cryptographically
 random `owa_k1_...` admin key is generated on first run in all environments; set
 `ALLOW_DEV_API_KEY=true` to seed the well-known `dev-admin-key` for local
 development only. Use an admin key to create additional keys with
 `POST /api/auth/api-keys` (see
 [API Specification](./06-api-specification.md#649-api-keys)).
+
+### Storage & Retention
+
+By default `MESSAGE_RETENTION_DAYS=0` (keep forever) and `MESSAGE_INLINE_MEDIA=inline` (media stored as base64 in the `messages` table, ~4/3 of file size up to `MEDIA_DOWNLOAD_MAX_BYTES` = 50 MiB, vs ~1 KB per text-only message). For media-heavy workloads, configure `MESSAGE_RETENTION_DAYS`, enable archive offloading (`MESSAGE_INLINE_MEDIA=archive` with `CHAT_MEDIA_ARCHIVE_ENABLED=true`, noting the 25 MiB `CHAT_MEDIA_ARCHIVE_MAX_BYTES` default and `CHAT_MEDIA_ARCHIVE_OUTBOUND=false` default), or set `MEDIA_DOWNLOAD_ENABLED=false`. A SQLite file gives the space of pruned rows back to the disk while OpenWA runs; one created by OpenWA 0.43.0 or older does so once it was compacted with `SQLITE_COMPACT_ON_START=true`. See the [Storage section](../README.md#-storage) and [Disk Space Low runbook](./11-operational-runbooks.md#runbook-disk-space-low).
 
 ## API Example
 
@@ -246,6 +251,6 @@ MIT License.
 
 **Start Reading: [01 - Project Overview](./01-project-overview.md)**
 
-_OpenWA Documentation · Last updated: 2026-07-28_
+_OpenWA Documentation_
 
 </div>

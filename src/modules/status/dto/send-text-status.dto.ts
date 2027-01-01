@@ -2,6 +2,12 @@ import { IsString, IsOptional, IsInt, IsIn, Matches, MaxLength, IsArray, ArrayMa
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { ToStrictArray, ToStrictNumber, ToStrictString } from '../../../common/utils/strict-boolean';
 
+/**
+ * A status recipient: a phone id whose digits follow canBePhoneNumber (a number with its country code, 5 to 20
+ * digits, none starting with 0 or 10), or a privacy id. The status DTO specs hold the two rules together.
+ */
+export const STATUS_RECIPIENT_PATTERN = /^((?!10)[1-9]\d{4,19}@c\.us|\d+@lid)$/;
+
 export class SendTextStatusDto {
   @ApiProperty({
     description: 'Status text body. Must contain a non-whitespace character.',
@@ -39,8 +45,8 @@ export class SendTextStatusDto {
   @ApiPropertyOptional({
     description:
       'Recipient JIDs (0–256). WhatsApp Status is not posted to a group — use @c.us or @lid individuals. ' +
-      'Required on the Baileys engine (it posts to exactly this allow-list); ignored by whatsapp-web.js, ' +
-      "which broadcasts to the account's status-privacy audience — omit it there.",
+      'Required on the Baileys engine (it posts to exactly this allow-list). Leave it out on whatsapp-web.js, ' +
+      "which can only post to the account's status-privacy audience and refuses a list with a 501.",
     type: String,
     isArray: true,
     example: ['628123456789@c.us'],
@@ -51,6 +57,6 @@ export class SendTextStatusDto {
   @IsArray()
   @ArrayMaxSize(256)
   @IsString({ each: true })
-  @Matches(/^\d+@(c\.us|lid)$/, { each: true, message: 'Invalid recipient JID' })
+  @Matches(STATUS_RECIPIENT_PATTERN, { each: true, message: 'Invalid recipient JID' })
   recipients?: string[];
 }

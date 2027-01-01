@@ -26,9 +26,13 @@ import { useToast } from '../hooks/useToast';
 import { useRole } from '../hooks/useRole';
 import { batchStopMessage, useNumberCheck, type CheckResultItem } from '../hooks/useNumberCheck';
 import { escapeCsvCell } from '../utils/csv';
-import { normalizePhoneText } from '../utils/phone';
+import { checkedNumber } from '../utils/formatPhone';
+import { normalizePhoneDigits, normalizePhoneText } from '../utils/phone';
 import { keepsSameKey } from '../utils/authLifecycle';
 import { isComposingKey } from '../utils/composition';
+import { onTabListKeyDown } from '../utils/tabKeys';
+import { scheduleObjectUrlRevoke } from '../utils/objectUrl';
+import { wordReadError } from '../utils/timeoutText';
 import './NumberChecker.css';
 
 // Every lookup is an outbound WhatsApp query that counts against the gateway's per-IP limit on this route
@@ -72,6 +76,7 @@ export function NumberChecker() {
 
   // Single Check State
   const [phoneNumber, setPhoneNumber] = useState('');
+  const singlePhoneRef = useRef<HTMLInputElement>(null);
   const [isCheckingSingle, setIsCheckingSingle] = useState(false);
   const [singleResult, setSingleResult] = useState<CheckResultItem | null>(null);
   const [copiedId, setCopiedId] = useState(false);
@@ -84,11 +89,14 @@ export function NumberChecker() {
   // the chosen session leaves the ready list and returns during the run, and a single check goes to it too.
   const shownSession = isCheckingBatch ? run.session : currentSession;
   const singleRun = useRef(0);
+  const checkingSingleRef = useRef(false);
   useEffect(() => {
     singleRun.current += 1;
+    checkingSingleRef.current = false;
     setIsCheckingSingle(false);
     return () => {
       singleRun.current += 1;
+      checkingSingleRef.current = false;
     };
   }, [shownSession]);
   const [batchFilter, setBatchFilter] = useState<'all' | 'registered' | 'unregistered' | 'failed'>('all');
@@ -103,9 +111,7 @@ export function NumberChecker() {
       let digits = raw.replace(/[^0-9]/g, '');
       const isInternational = raw.trim().startsWith('+') || digits.startsWith('00');
       // 1. If international dial exit code 00 is present (e.g. 009196...), strip '00'
-      if (digits.startsWith('00') && digits.length >= 12) {
-        digits = digits.substring(2);
-      }
+      digits = normalizePhoneDigits(digits);
       // 2. If user entered +91 with domestic trunk 0 (e.g. +91 096... -> 13 digits), strip trunk 0
       if (applyPrefix && digits.length === 13 && digits.startsWith('910')) {
         digits = '91' + digits.substring(3);
@@ -154,7 +160,7 @@ export function NumberChecker() {
       }
       let d = raw.replace(/[^0-9]/g, '');
       const isInternational = raw.startsWith('+') || d.startsWith('00');
-      if (d.startsWith('00') && d.length >= 12) d = d.substring(2);
+      d = normalizePhoneDigits(d);
       if (autoPrefix91 && d.length === 13 && d.startsWith('910')) d = '91' + d.substring(3);
       if (autoPrefix91 && !isInternational && d.length === 11 && d.startsWith('0')) d = d.substring(1);
 
@@ -184,7 +190,7 @@ export function NumberChecker() {
 
   // Perform single check
   const handleSingleCheck = async () => {
-    if (!canWrite || isCheckingSingle) return;
+    if (!canWrite || checkingSingleRef.current || isCheckingSingle) return;
     const formatted = formatNumberForCheck(phoneNumber);
     if (!formatted) {
       toast.error(t('numberChecker.toast.enterNumber'));
@@ -202,6 +208,7 @@ export function NumberChecker() {
     const request = ++singleRun.current;
     const sameKey = keepsSameKey();
     const isCurrent = () => singleRun.current === request && sameKey();
+    checkingSingleRef.current = true;
     setIsCheckingSingle(true);
     try {
       const res = await contactApi.checkNumber(shownSession, formatted);
@@ -234,7 +241,13 @@ export function NumberChecker() {
         err instanceof Error ? err.message : t('numberChecker.toast.unknownError'),
       );
     } finally {
-      if (singleRun.current === request) setIsCheckingSingle(false);
+      if (singleRun.current === request) {
+        checkingSingleRef.current = false;
+        setIsCheckingSingle(false);
+        if (isCurrent() && (document.activeElement === null || document.activeElement === document.body)) {
+          singlePhoneRef.current?.focus({ preventScroll: true });
+        }
+      }
     }
   };
 
@@ -244,7 +257,7 @@ export function NumberChecker() {
     if (await copyToClipboard(id)) {
       setCopiedId(true);
       setTimeout(() => setCopiedId(false), 2000);
-    }
+    } else toast.error(t('common.copyFailed'));
   };
 
   // Perform batch check
@@ -293,7 +306,7 @@ export function NumberChecker() {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    URL.revokeObjectURL(url);
+    scheduleObjectUrlRevoke(url);
   };
 
   const registeredCount = batchResults.filter(r => r.status === 'registered').length;
@@ -316,7 +329,7 @@ export function NumberChecker() {
         <div className="error-banner" role="alert">
           <AlertCircle size={20} />
           <span className="error-banner-text">
-            {t('dashboard.loadError')}: {sessionsError.message}
+            {t('dashboard.loadError')}: {wordReadError(sessionsError.message, t)}
           </span>
         </div>
       )}
@@ -338,10 +351,11 @@ export function NumberChecker() {
       )}
 
       {/* Mode Tabs */}
-      <div className="nc-tabs" role="tablist">
+      <div className="nc-tabs" role="tablist" onKeyDown={onTabListKeyDown}>
         <button
           role="tab"
           aria-selected={activeTab === 'single'}
+          tabIndex={activeTab === 'single' ? 0 : -1}
           className={`nc-tab ${activeTab === 'single' ? 'active' : ''}`}
           onClick={() => setActiveTab('single')}
         >
@@ -350,6 +364,7 @@ export function NumberChecker() {
         <button
           role="tab"
           aria-selected={activeTab === 'batch'}
+          tabIndex={activeTab === 'batch' ? 0 : -1}
           className={`nc-tab ${activeTab === 'batch' ? 'active' : ''}`}
           onClick={() => setActiveTab('batch')}
         >
@@ -395,6 +410,7 @@ export function NumberChecker() {
                 </label>
                 <div className="nc-input-row">
                   <input
+                    ref={singlePhoneRef}
                     id="nc-single-phone"
                     type="text"
                     dir="ltr"
@@ -405,7 +421,7 @@ export function NumberChecker() {
                     onKeyDown={e => {
                       if (e.key === 'Enter' && !isComposingKey(e.nativeEvent)) handleSingleCheck();
                     }}
-                    disabled={isCheckingSingle}
+                    readOnly={isCheckingSingle}
                   />
                   <button
                     className="nc-btn nc-btn-primary"
@@ -508,7 +524,7 @@ export function NumberChecker() {
                     )}
                     <div className="nc-result-header-text">
                       <div className="nc-result-phone">
-                        <bdi dir="ltr">+{singleResult.number}</bdi>
+                        <bdi dir="ltr">+{checkedNumber(singleResult)}</bdi>
                       </div>
                       {singleResult.exists ? (
                         <span className="nc-status-badge registered">
@@ -606,7 +622,7 @@ export function NumberChecker() {
                     {recentChecks.map((item, idx) => (
                       <tr key={`${item.number}-${idx}`}>
                         <td style={{ fontWeight: 600 }}>
-                          <bdi dir="ltr">+{item.number}</bdi>
+                          <bdi dir="ltr">+{checkedNumber(item)}</bdi>
                         </td>
                         <td>
                           {item.status === 'registered' ? (
@@ -911,7 +927,7 @@ export function NumberChecker() {
                       <tr key={`${item.number}-${idx}`}>
                         <td style={{ color: 'var(--text-muted)' }}>{idx + 1}</td>
                         <td style={{ fontWeight: 600 }}>
-                          <bdi dir="ltr">+{item.number}</bdi>
+                          <bdi dir="ltr">+{checkedNumber(item)}</bdi>
                         </td>
                         <td>
                           {item.status === 'registered' ? (
@@ -922,7 +938,9 @@ export function NumberChecker() {
                             <div style={{ display: 'inline-flex', flexDirection: 'column', gap: '0.25rem' }}>
                               <span
                                 className="nc-status-badge error"
-                                title={item.error || t('numberChecker.toast.lookupFailed')}
+                                title={
+                                  item.error ? wordReadError(item.error, t) : t('numberChecker.toast.lookupFailed')
+                                }
                               >
                                 <AlertCircle size={13} /> {t('numberChecker.status.failed')}
                               </span>
@@ -935,7 +953,7 @@ export function NumberChecker() {
                                     wordBreak: 'break-word',
                                   }}
                                 >
-                                  {item.error}
+                                  {wordReadError(item.error, t)}
                                 </span>
                               )}
                             </div>

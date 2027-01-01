@@ -1,6 +1,8 @@
 import { WhatsAppWebJsAdapter } from './whatsapp-web-js.adapter';
+import { readCurrentLid } from './wwebjs-contacts';
 import { EngineStatus } from '../interfaces/whatsapp-engine.interface';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
+import { MessageNotFoundError } from '../../common/errors/message-not-found.error';
 import { RecipientUnreachableError } from '../../common/errors/recipient-unreachable.error';
 import { countsTowardSendBreaker, sentNothing } from '../../modules/message/send-pacing.service';
 import * as loadRemoteMediaModule from '../../common/media/load-remote-media';
@@ -47,12 +49,19 @@ function gate(): Gate {
 const PHASES = ['while destroy() runs', 'after destroy() settled'] as const;
 type Phase = (typeof PHASES)[number];
 
+/** A page that defines every function the library calls in it. */
+const evaluate = (): Promise<boolean> => Promise.resolve(true);
+
 /** A READY adapter around `client`, and a way to begin its teardown in either phase. */
 function readyAdapter(client: Record<string, unknown>) {
   const destroyed = gate();
   const adapter = new WhatsAppWebJsAdapter({ sessionId: 's', sessionDataPath: './data/sessions', puppeteer: {} });
   (adapter as unknown as { status: EngineStatus }).status = EngineStatus.READY;
-  (adapter as unknown as { client: unknown }).client = { ...client, destroy: jest.fn(() => destroyed.wait) };
+  (adapter as unknown as { client: unknown }).client = {
+    pupPage: { evaluate },
+    ...client,
+    destroy: jest.fn(() => destroyed.wait),
+  };
   let teardown: Promise<void> | undefined;
   return {
     adapter,
@@ -124,8 +133,9 @@ const CASES: Case[] = [
     name: 'a profile picture upload',
     build: parked => {
       mediaFetchParked(parked);
-      const setProfilePicture = jest.fn();
-      return { client: { setProfilePicture }, unreached: setProfilePicture };
+      // The picture is sent in the page, under the id of the account itself.
+      const evaluate = jest.fn();
+      return { client: { info: { wid: found(CHAT) }, pupPage: { evaluate } }, unreached: evaluate };
     },
     run: adapter => adapter.setProfilePicture({ mimetype: 'image/png', data: MEDIA_URL }),
   },
@@ -145,32 +155,28 @@ const CASES: Case[] = [
     // non-idempotent one (an add) would otherwise reach the closing page and fail as a plain 500.
     name: 'a participant add parked in the group lookup',
     build: parked => {
-      const addParticipants = jest.fn();
-      const chat = { isGroup: true, addParticipants };
-      return { client: { getChatById: () => parked.park().then(() => chat) }, unreached: addParticipants };
+      // The add is sent in the page, right after the lookup.
+      const evaluate = jest.fn();
+      const chat = { isGroup: true };
+      return {
+        client: { getChatById: () => parked.park().then(() => chat), pupPage: { evaluate } },
+        unreached: evaluate,
+      };
     },
     run: adapter => adapter.addParticipants('120363@g.us', ['628111@c.us']),
   },
   {
     name: 'a group subject change parked in the group lookup',
     build: parked => {
-      const setSubject = jest.fn();
-      const chat = { isGroup: true, setSubject };
-      return { client: { getChatById: () => parked.park().then(() => chat) }, unreached: setSubject };
-    },
-    run: adapter => adapter.setGroupSubject('120363@g.us', 'New subject'),
-  },
-  {
-    name: 'a chat label change',
-    build: parked => {
-      const addOrRemoveLabels = jest.fn();
-      const chat = { getLabels: () => Promise.resolve([]) };
+      // The write is sent in the page, right after the lookup.
+      const evaluate = jest.fn();
+      const chat = { isGroup: true };
       return {
-        client: { getChatById: () => parked.park().then(() => chat), addOrRemoveLabels },
-        unreached: addOrRemoveLabels,
+        client: { getChatById: () => parked.park().then(() => chat), pupPage: { evaluate } },
+        unreached: evaluate,
       };
     },
-    run: adapter => adapter.addLabelToChat(CHAT, '7'),
+    run: adapter => adapter.setGroupSubject('120363@g.us', 'New subject'),
   },
   {
     name: 'a chat mute',
@@ -196,11 +202,9 @@ const CASES: Case[] = [
     // A picture lookup by phone id that came back empty is retried by the LID the page holds.
     name: 'a profile picture read retried by its LID',
     build: parked => {
-      const evaluate = jest.fn();
-      return {
-        client: { getProfilePicUrl: () => parked.park().then(() => undefined), pupPage: { evaluate } },
-        unreached: evaluate,
-      };
+      const readLid = jest.fn();
+      const evaluate = (fn: unknown) => (fn === readCurrentLid ? readLid() : parked.park().then(() => ({}))) as unknown;
+      return { client: { pupPage: { evaluate } }, unreached: readLid };
     },
     run: adapter => adapter.getProfilePicture(CHAT),
   },
@@ -255,7 +259,7 @@ const CASES: Case[] = [
         unreached: forward,
       };
     },
-    run: adapter => adapter.forwardMessage('src@c.us', CHAT, 'M1'),
+    run: adapter => adapter.forwardMessage('6281200000013@c.us', CHAT, 'M1'),
   },
   {
     name: 'a forward parked in the destination lookup',
@@ -267,7 +271,7 @@ const CASES: Case[] = [
         unreached: forward,
       };
     },
-    run: adapter => adapter.forwardMessage('src@c.us', CHAT, 'M1'),
+    run: adapter => adapter.forwardMessage('6281200000013@c.us', CHAT, 'M1'),
   },
   {
     name: 'a forward parked in the read of the destination chat',
@@ -279,12 +283,12 @@ const CASES: Case[] = [
         client: {
           getNumberId: () => Promise.resolve(found(CHAT)),
           getChatById: (id: string) =>
-            id === 'src@c.us' ? Promise.resolve(source) : parked.park().then(() => destination),
+            id === '6281200000013@c.us' ? Promise.resolve(source) : parked.park().then(() => destination),
         },
         unreached: forward,
       };
     },
-    run: adapter => adapter.forwardMessage('src@c.us', CHAT, 'M1'),
+    run: adapter => adapter.forwardMessage('6281200000013@c.us', CHAT, 'M1'),
   },
 ];
 
@@ -365,7 +369,7 @@ describe('whatsapp-web.js operations that race a session teardown', () => {
 
   it.each([
     ['a reply', (adapter: WhatsAppWebJsAdapter) => adapter.replyToMessage(CHAT, 'Q1', 'hi')],
-    ['a forward', (adapter: WhatsAppWebJsAdapter) => adapter.forwardMessage('src@c.us', CHAT, 'M1')],
+    ['a forward', (adapter: WhatsAppWebJsAdapter) => adapter.forwardMessage('6281200000013@c.us', CHAT, 'M1')],
   ])('leaves an ordinary failure in the history read of %s untouched on a ready session', async (_kind, run) => {
     const boom = new Error('Evaluation failed: boom');
     const chat = { fetchMessages: () => Promise.reject(boom) };
@@ -384,12 +388,12 @@ describe('whatsapp-web.js operations that race a session teardown', () => {
     const destination = { fetchMessages: () => Promise.reject(new Error('Evaluation failed: boom')) };
     const { adapter } = readyAdapter({
       getNumberId: () => Promise.resolve(found(CHAT)),
-      getChatById: (id: string) => Promise.resolve(id === 'src@c.us' ? source : destination),
+      getChatById: (id: string) => Promise.resolve(id === '6281200000013@c.us' ? source : destination),
     });
     const onDisconnected = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onDisconnected };
 
-    await expect(adapter.forwardMessage('src@c.us', CHAT, 'M1')).resolves.toEqual({
+    await expect(adapter.forwardMessage('6281200000013@c.us', CHAT, 'M1')).resolves.toEqual({
       id: '',
       timestamp: expect.any(Number) as unknown,
     });
@@ -409,15 +413,15 @@ describe('whatsapp-web.js operations that race a session teardown', () => {
     const source = { fetchMessages: () => Promise.resolve([{ id: { _serialized: 'M1' }, forward }]) };
     const destination = { fetchMessages: () => Promise.reject(new Error(message)) };
     const { adapter } = readyAdapter({
-      pupPage: { isClosed: () => false },
+      pupPage: { evaluate, isClosed: () => false },
       pupBrowser: { connected: true },
       getNumberId: () => Promise.resolve(found(CHAT)),
-      getChatById: (id: string) => Promise.resolve(id === 'src@c.us' ? source : destination),
+      getChatById: (id: string) => Promise.resolve(id === '6281200000013@c.us' ? source : destination),
     });
     const onDisconnected = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onDisconnected };
 
-    await expect(adapter.forwardMessage('src@c.us', CHAT, 'M1')).resolves.toEqual({
+    await expect(adapter.forwardMessage('6281200000013@c.us', CHAT, 'M1')).resolves.toEqual({
       id: '',
       timestamp: expect.any(Number) as unknown,
     });
@@ -435,21 +439,73 @@ describe('whatsapp-web.js operations that race a session teardown', () => {
     const destination = { fetchMessages: () => Promise.reject(closedTarget()) };
     let closed = false;
     const { adapter } = readyAdapter({
-      pupPage: { isClosed: () => closed },
+      pupPage: { evaluate, isClosed: () => closed },
       pupBrowser: { connected: true },
       getNumberId: () => Promise.resolve(found(CHAT)),
-      getChatById: (id: string) => Promise.resolve(id === 'src@c.us' ? source : destination),
+      getChatById: (id: string) => Promise.resolve(id === '6281200000013@c.us' ? source : destination),
     });
     const onDisconnected = jest.fn();
     (adapter as unknown as { callbacks: unknown }).callbacks = { onDisconnected };
     setTimeout(() => (closed = true), 60);
 
-    const result = await outcomeOf(adapter.forwardMessage('src@c.us', CHAT, 'M1'));
+    const result = await outcomeOf(adapter.forwardMessage('6281200000013@c.us', CHAT, 'M1'));
 
     expect(result).toEqual({ error: expect.any(EngineNotReadyError) as unknown });
     expect(forward).not.toHaveBeenCalled();
     expect(onDisconnected).toHaveBeenCalledTimes(1);
     expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+  });
+
+  describe('the lookup of a quoted message by the id it goes by now', () => {
+    const quoting = (client: Record<string, unknown>) => {
+      const sendMessage = jest.fn(() => Promise.reject(new Error('Could not get the quoted message.')));
+      const { adapter } = readyAdapter({
+        getNumberId: () => Promise.resolve(found(LID)),
+        getMessageById: () => Promise.resolve(null),
+        sendMessage,
+        ...client,
+      });
+      const onDisconnected = jest.fn();
+      (adapter as unknown as { callbacks: unknown }).callbacks = { onDisconnected };
+      const quotedMessageId = `true_${CHAT}_3EB0ABCD`;
+      return {
+        adapter,
+        sendMessage,
+        onDisconnected,
+        send: () => adapter.sendLocationMessage(CHAT, { latitude: 1, longitude: 2, quotedMessageId }),
+      };
+    };
+
+    // As for the read before a forward: the send has its answer by then, and a live page only quoted the words.
+    it('leaves the session ready when it says "connection closed" and the page is alive', async () => {
+      const { adapter, sendMessage, onDisconnected, send } = quoting({
+        pupPage: { isClosed: () => false },
+        pupBrowser: { isConnected: () => true },
+        getChatById: () => Promise.reject(new Error('Evaluation failed: Error: connection closed')),
+      });
+
+      const result = await outcomeOf(send());
+
+      expect(result).toEqual({ error: expect.any(MessageNotFoundError) as unknown });
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(onDisconnected).not.toHaveBeenCalled();
+      expect(adapter.getStatus()).toBe(EngineStatus.READY);
+    });
+
+    it('still reports a page that is gone', async () => {
+      const { adapter, sendMessage, onDisconnected, send } = quoting({
+        pupPage: { isClosed: () => true },
+        pupBrowser: { isConnected: () => false },
+        getChatById: () => Promise.reject(closedTarget()),
+      });
+
+      const result = await outcomeOf(send());
+
+      expect(result).toEqual({ error: expect.any(MessageNotFoundError) as unknown });
+      expect(sendMessage).toHaveBeenCalledTimes(1);
+      expect(onDisconnected).toHaveBeenCalledTimes(1);
+      expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
+    });
   });
 
   it('keeps a send that was already on the wire an outcome-unknown failure', async () => {
@@ -516,7 +572,7 @@ const DEATH_CASES: DeathCase[] = [
     build: () => ({
       client: { getNumberId: () => Promise.resolve(found(CHAT)), getChatById: () => Promise.reject(closedTarget()) },
     }),
-    run: adapter => adapter.forwardMessage('src@c.us', CHAT, 'M1'),
+    run: adapter => adapter.forwardMessage('6281200000013@c.us', CHAT, 'M1'),
   },
   {
     name: 'the source history read of a forward',
@@ -528,7 +584,7 @@ const DEATH_CASES: DeathCase[] = [
         unreached: forward,
       };
     },
-    run: adapter => adapter.forwardMessage('src@c.us', CHAT, 'M1'),
+    run: adapter => adapter.forwardMessage('6281200000013@c.us', CHAT, 'M1'),
   },
   {
     // A failed destination read never blocks a forward by itself, but a page that died under it does.
@@ -538,14 +594,15 @@ const DEATH_CASES: DeathCase[] = [
       const source = { fetchMessages: () => Promise.resolve([{ id: { _serialized: 'M1' }, forward }]) };
       return {
         client: {
-          pupPage: { isClosed: () => true },
+          pupPage: { evaluate, isClosed: () => true },
           getNumberId: () => Promise.resolve(found(CHAT)),
-          getChatById: (id: string) => (id === 'src@c.us' ? Promise.resolve(source) : Promise.reject(closedTarget())),
+          getChatById: (id: string) =>
+            id === '6281200000013@c.us' ? Promise.resolve(source) : Promise.reject(closedTarget()),
         },
         unreached: forward,
       };
     },
-    run: adapter => adapter.forwardMessage('src@c.us', CHAT, 'M1'),
+    run: adapter => adapter.forwardMessage('6281200000013@c.us', CHAT, 'M1'),
   },
   {
     name: 'the destination history read of a forward',
@@ -555,15 +612,15 @@ const DEATH_CASES: DeathCase[] = [
       const destination = { fetchMessages: () => Promise.reject(closedTarget()) };
       return {
         client: {
-          pupPage: { isClosed: () => false },
+          pupPage: { evaluate, isClosed: () => false },
           pupBrowser: { connected: false },
           getNumberId: () => Promise.resolve(found(CHAT)),
-          getChatById: (id: string) => Promise.resolve(id === 'src@c.us' ? source : destination),
+          getChatById: (id: string) => Promise.resolve(id === '6281200000013@c.us' ? source : destination),
         },
         unreached: forward,
       };
     },
-    run: adapter => adapter.forwardMessage('src@c.us', CHAT, 'M1'),
+    run: adapter => adapter.forwardMessage('6281200000013@c.us', CHAT, 'M1'),
   },
 ];
 

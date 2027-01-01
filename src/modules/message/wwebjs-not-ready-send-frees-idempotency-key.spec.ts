@@ -17,6 +17,8 @@ import { SendIdempotencyKey } from './entities/send-idempotency-key.entity';
 import { SendIdempotencyService } from './idempotency/send-idempotency.service';
 import { SendIdempotencyInterceptor } from './idempotency/send-idempotency.interceptor';
 import { WhatsAppWebJsAdapter } from '../../engine/adapters/whatsapp-web-js.adapter';
+import { PAGE_RELOADED_DURING_SEND_MESSAGE } from '../../engine/adapters/wwebjs-messaging';
+import { hasUnknownOutcome } from '../../common/errors/engine-not-sent.error';
 import {
   NAVIGATION_REINJECT_GRACE_MS,
   PAGE_RELOADING_MESSAGE,
@@ -90,9 +92,11 @@ describe('a keyed whatsapp-web.js send refused with the not-ready 409', () => {
         {
           provide: SendPacingService,
           useValue: {
+            handOver: (_: string, send: () => unknown) => send(),
             assertSendAllowed: jest.fn().mockResolvedValue(jest.fn()),
             recordSendFailure: jest.fn(),
             recordSendSuccess: jest.fn(),
+            noteResolvedNumber: jest.fn(),
           },
         },
         { provide: getRepositoryToken(Message, 'data'), useValue: repository },
@@ -171,9 +175,14 @@ describe('a keyed whatsapp-web.js send refused with the not-ready 409', () => {
     const error = await failure();
 
     expect(error).toBeInstanceOf(HttpException);
-    expect({ status: (error as HttpException).getStatus(), message: (error as Error).message }).toEqual({
-      status: 409,
+    expect((error as HttpException).getStatus()).toBe(409);
+    // What the client reads: the code that tells this conflict from the others, and the interval to ask again at.
+    expect((error as HttpException).getResponse()).toEqual({
+      statusCode: 409,
+      error: 'Conflict',
       message: PAGE_RELOADING_MESSAGE,
+      code: 'ENGINE_PAGE_RELOADING',
+      retryAfterSeconds: 5,
     });
     expect(client.sendMessage).not.toHaveBeenCalled();
     expect(await keyState()).toBe('absent');
@@ -235,6 +244,7 @@ describe('a keyed whatsapp-web.js send refused with the not-ready 409', () => {
 
   it('frees the key of a forward whose session goes away while its destination is read before the first attempt', async () => {
     const forwardCopy = jest.fn().mockResolvedValue(undefined);
+    client.pupPage.evaluate.mockResolvedValue(true);
     const source = {
       fetchMessages: jest.fn().mockResolvedValue([{ id: { _serialized: 'SRC1' }, forward: forwardCopy }]),
     };
@@ -251,6 +261,36 @@ describe('a keyed whatsapp-web.js send refused with the not-ready 409', () => {
     expect((error as HttpException).getStatus()).toBe(409);
     expect(forwardCopy).not.toHaveBeenCalled();
     expect(await keyState()).toBe('absent');
+  });
+
+  // The page defines what a forward runs only once a bundle has loaded, and the adapter loads it first. That asks
+  // nothing of WhatsApp, so the 503 of a load that fails and the 501 of a build without it free the key as the 409 does.
+  it.each([
+    ['the page does not load', 'failed', 503],
+    ['the page does not know', 'absent', 501],
+  ])('frees the key of a forward whose bundle %s; the retry forwards', async (_case, load, status) => {
+    const forwardCopy = jest.fn().mockResolvedValue(undefined);
+    const source = {
+      fetchMessages: jest.fn().mockResolvedValue([{ id: { _serialized: 'SRC1' }, forward: forwardCopy }]),
+    };
+    // The chat holds the copy once the forward has run.
+    const destination = {
+      fetchMessages: jest.fn(() =>
+        Promise.resolve(forwardCopy.mock.calls.length ? [{ id: { _serialized: 'COPY1' }, timestamp: 1 }] : []),
+      ),
+    };
+    client.getChatById.mockImplementation((id: string) => Promise.resolve(id === GROUP ? source : destination));
+    client.pupPage.evaluate.mockResolvedValueOnce(false).mockResolvedValueOnce(load);
+
+    const error = await failure(forward());
+
+    expect((error as HttpException).getStatus()).toBe(status);
+    expect(forwardCopy).not.toHaveBeenCalled();
+    expect(await keyState()).toBe('absent');
+
+    client.pupPage.evaluate.mockResolvedValue(true);
+    await withKey(forward());
+    expect(forwardCopy).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the key when the page send itself fails', async () => {
@@ -281,6 +321,7 @@ describe('a keyed whatsapp-web.js send refused with the not-ready 409', () => {
 
   it('keeps the key when a forward retried after No LID for user is refused before its second attempt', async () => {
     const forwardCopy = jest.fn().mockRejectedValue(new Error('No LID for user'));
+    client.pupPage.evaluate.mockResolvedValue(true);
     const source = {
       fetchMessages: jest.fn().mockResolvedValue([{ id: { _serialized: 'SRC1' }, forward: forwardCopy }]),
     };
@@ -302,5 +343,56 @@ describe('a keyed whatsapp-web.js send refused with the not-ready 409', () => {
     expect((error as HttpException).getStatus()).toBe(409);
     expect(forwardCopy).toHaveBeenCalledTimes(1);
     expect(await keyState()).toBe('failed');
+    // A copy may have been forwarded, so a paced send keeps its admission as the keyed send keeps its key.
+    expect(hasUnknownOutcome(error)).toBe(true);
+  });
+
+  // The reload refusal tells a client to ask again, which is right for a request that sent nothing. Once an attempt has
+  // run, the same reload says only that the page went away under a message that may be out: the answer carries no code
+  // and no interval, and the key stays taken.
+  describe('when WhatsApp Web reloads its page after a first attempt has run', () => {
+    const IN_FLIGHT = 'Protocol error (Runtime.callFunctionOn): Execution context was destroyed.';
+    const expectOutcomeUnknown = async (error: unknown): Promise<void> => {
+      expect((error as HttpException).getStatus()).toBe(409);
+      expect((error as HttpException).getResponse()).toEqual({
+        statusCode: 409,
+        error: 'Conflict',
+        message: PAGE_RELOADED_DURING_SEND_MESSAGE,
+      });
+      expect(hasUnknownOutcome(error)).toBe(true);
+      expect(await keyState()).toBe('failed');
+      // The retry with the same key is told the first one may have been sent, where a freed key would send it again.
+      await expect(withKey(sendText(PHONE))).rejects.toMatchObject({
+        response: { code: 'IDEMPOTENCY_OUTCOME_UNKNOWN' },
+      });
+    };
+
+    it('answers a send that met the reload once its recipient was re-resolved without the code and the interval', async () => {
+      client.sendMessage.mockRejectedValue(new Error('No LID for user'));
+      client.getNumberId
+        .mockImplementationOnce((number: string) => Promise.resolve({ _serialized: number }))
+        .mockImplementationOnce(() => {
+          reload();
+          return Promise.resolve({ _serialized: LID });
+        });
+
+      const error = await failure(sendText(PHONE));
+
+      expect(client.sendMessage).toHaveBeenCalledTimes(1);
+      await expectOutcomeUnknown(error);
+    });
+
+    it('answers a send whose re-resolution the reload cut short the same way', async () => {
+      client.sendMessage.mockRejectedValue(new Error('No LID for user'));
+      client.getNumberId
+        .mockImplementationOnce((number: string) => Promise.resolve({ _serialized: number }))
+        // The call dies with the navigation error before the page tells of its navigation.
+        .mockImplementationOnce(() => Promise.reject(new Error(IN_FLIGHT)));
+
+      const error = await failure(sendText(PHONE));
+
+      expect(client.sendMessage).toHaveBeenCalledTimes(1);
+      await expectOutcomeUnknown(error);
+    });
   });
 });

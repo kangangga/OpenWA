@@ -25,9 +25,9 @@ function scriptedRepo(initial: Partial<ChatState>[] = []) {
   const issue = (name: string, key: string, apply: () => unknown) =>
     new Promise<unknown>(answer => waiting.push({ name, key, apply, answer }));
   const repo = {
-    find: (opts?: { where?: { sessionId: string }; order?: { updatedAt?: 'DESC' }; take?: number }) =>
+    find: (opts?: { where?: { sessionId?: string }; order?: { updatedAt?: 'DESC' }; take?: number }) =>
       issue('find', '*', () => {
-        const found = [...rows.values()].filter(r => !opts?.where || r.sessionId === opts.where.sessionId);
+        const found = [...rows.values()].filter(r => !opts?.where?.sessionId || r.sessionId === opts.where.sessionId);
         const at = (r: ChatState) => r.updatedAt?.getTime() ?? 0;
         if (opts?.order?.updatedAt === 'DESC') found.sort((a, b) => at(b) - at(a));
         return (opts?.take ? found.slice(0, opts.take) : found).map(r => ({ ...r }));
@@ -438,8 +438,8 @@ describe('ChatStateStoreService under a seeded interleaving of loads and writes'
     else process.env[ENV] = orig;
   });
 
-  // The ops below never mark a deletion, so the model leaves that field out.
-  const FIELDS: Exclude<ChatStateField, 'deletedAt'>[] = ['muteEndTime', 'archived', 'pinned'];
+  // The ops below never mark a deletion, so the model leaves those fields out.
+  const FIELDS: Exclude<ChatStateField, 'deletedAt' | 'deletionFloor'>[] = ['muteEndTime', 'archived', 'pinned'];
   const SESSIONS = ['s1', 's2'];
   const CHATS = ['a@s.whatsapp.net', 'b@s.whatsapp.net', 'c@g.us'];
   type Patch = { muteEndTime?: number | null; archived?: boolean; pinned?: boolean };

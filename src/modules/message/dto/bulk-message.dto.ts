@@ -186,7 +186,11 @@ class BulkMessageOptionsDto {
   @Max(60000)
   delayBetweenMessages?: number;
 
-  @ApiPropertyOptional({ description: 'Add random 0-2s to delay', default: true })
+  @ApiPropertyOptional({
+    description:
+      "Add random 0-2s to the delay, or to the wait for the session's minimum gap or hourly cap when that is longer.",
+    default: true,
+  })
   @ToStrictBoolean()
   @IsOptional()
   @IsBoolean()
@@ -271,11 +275,44 @@ export class BatchProgressDto {
 }
 
 export class BatchMessageErrorDto {
-  @ApiProperty({ description: 'Machine-readable failure code.', example: 'RECIPIENT_UNREACHABLE' })
+  @ApiProperty({
+    description:
+      'Machine-readable failure code: `SEND_FAILED` when the engine refused or failed the send (a recipient WhatsApp ' +
+      'does not know included), `SEND_BLOCKED` when the media URL was refused by the SSRF guard, and ' +
+      '`SEND_PACING_LIMITED` when send pacing refused the send.',
+    example: 'SEND_FAILED',
+  })
   code!: string;
 
   @ApiProperty({ example: 'The number is not registered on WhatsApp' })
   message!: string;
+
+  @ApiPropertyOptional({
+    description:
+      'With `SEND_PACING_LIMITED`: the rule that refused the send, `daily_cap`, `cold_daily_cap`, `breaker_open` or ' +
+      '`quiet_hours`. Later releases can add rules. Never `min_gap` or `hourly_cap`: a batch waits for its turn.',
+    example: 'daily_cap',
+  })
+  reason?: string;
+
+  @ApiPropertyOptional({
+    type: 'integer',
+    description:
+      'With `SEND_PACING_LIMITED`: seconds until the session accepts sends again, counted from when this message was refused.',
+    example: 34521,
+  })
+  retryAfterSeconds?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'With `SEND_FAILED`: `true` when the message may have reached the recipient all the same, because the engine was ' +
+      'asked to send it and gave no clear answer, such as a timeout, a lost connection or a reload of its WhatsApp Web ' +
+      'page. Check the chat before sending to them again. Never `false`: every other failure goes without it, a ' +
+      'recipient WhatsApp cannot resolve and a chat it refused before the message was written included, and so does a ' +
+      'result stored by an earlier version.',
+    example: true,
+  })
+  outcomeUnknown?: boolean;
 }
 
 /** Per-recipient outcome of a batch send. */
@@ -324,7 +361,10 @@ export class BatchStatusResponseDto {
     type: String,
     format: 'date-time',
     nullable: true,
-    description: 'When the batch reached a terminal status; null while it is still running.',
+    description:
+      'When the batch ended; null while it is still running. A cancelled batch runs on until the message that was ' +
+      'being sent has its result, and gets no result after that. It stays null when that result was never stored, as ' +
+      'when the gateway stopped first.',
   })
   completedAt?: Date | null;
 }
@@ -336,6 +376,11 @@ export class BatchCancelResponseDto {
   @ApiProperty({ enum: BatchStatus, example: BatchStatus.CANCELLED })
   status!: BatchStatus;
 
-  @ApiProperty({ type: BatchProgressDto })
+  @ApiProperty({
+    type: BatchProgressDto,
+    description:
+      'The counters of the last saved checkpoint. A recipient whose send is running when the batch is cancelled may ' +
+      'still be delivered, and then counts as sent in `GET batch/{batchId}`.',
+  })
   progress!: BatchProgressDto;
 }

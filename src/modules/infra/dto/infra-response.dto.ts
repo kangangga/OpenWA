@@ -39,6 +39,23 @@ export class InfraDatabaseStatusDto {
     example: false,
   })
   running?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      'Size on disk of the data database in bytes: on SQLite the file and its write-ahead log, on PostgreSQL what ' +
+      '`pg_database_size` answers. Absent when it could not be read.',
+    example: 1288490189,
+  })
+  sizeBytes?: number;
+
+  @ApiPropertyOptional({
+    description:
+      'SQLite only: the part of `sizeBytes` that is free space inside a file OpenWA 0.43.0 or older made. New rows use ' +
+      'it, but only a compaction gives it back to the disk (`SQLITE_COMPACT_ON_START=true`). Absent up to 64 MiB, and ' +
+      'for a file that gives its free space back by itself.',
+    example: 681574400,
+  })
+  reclaimableBytes?: number;
 }
 
 export class InfraRedisStatusDto {
@@ -129,7 +146,12 @@ export class InfraEngineStatusDto {
   @ApiProperty({ description: 'Active engine.', example: 'baileys' })
   type!: string;
 
-  @ApiProperty({ description: 'Whether Chromium runs headless. Meaningful for whatsapp-web.js only.', example: true })
+  @ApiProperty({
+    description:
+      'Whether Chromium runs headless, from `PUPPETEER_HEADLESS`. A stored whatsapp-web.js plugin config can override ' +
+      'it for sessions, and is not reflected here. Meaningful for whatsapp-web.js only.',
+    example: true,
+  })
   headless!: boolean;
 
   @ApiProperty({ example: './data/sessions' })
@@ -137,8 +159,9 @@ export class InfraEngineStatusDto {
 
   @ApiProperty({
     description:
-      'Effective Chromium launch arguments: PUPPETEER_ARGS or the defaults, with --lang=en-US appended unless a ' +
-      '--lang flag is already present.',
+      'Chromium launch arguments from `PUPPETEER_ARGS` or the defaults, with --lang=en-US appended unless a ' +
+      '--lang flag is already present. A stored whatsapp-web.js plugin config (`puppeteer.args`) takes precedence ' +
+      'for sessions and is not reflected here.',
     example: '--no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage --disable-gpu --lang=en-US',
   })
   browserArgs!: string;
@@ -147,9 +170,10 @@ export class InfraEngineStatusDto {
     type: String,
     nullable: true,
     description:
-      'whatsapp-web.js only: the WhatsApp Web build sessions request as their pin, which is distinct from the ' +
-      'library version. A page can still run another build; each session logs the one it runs when it reaches ' +
-      'ready. Omitted for other engines.',
+      'whatsapp-web.js only: the WhatsApp Web build the gateway resolves for sessions to pin, which is distinct ' +
+      'from the library version. It is not read back from a page. A session whose pinned page cannot be ' +
+      'downloaded or written starts unpinned and logs `web_version_html_unavailable`, and a page can still run ' +
+      'another build; each session logs the one it runs when it reaches ready. Omitted for other engines.',
     example: '2.3000.1234567890',
   })
   webVersion?: string | null;
@@ -303,7 +327,7 @@ export class InfraConfigDatabaseDto {
   @ApiProperty({ example: 'public' })
   schema!: string;
 
-  @ApiProperty({ example: 10 })
+  @ApiProperty({ type: 'integer', example: 10 })
   poolSize!: number;
 
   @ApiProperty({ example: false })
@@ -473,6 +497,7 @@ export class MigrationTablesDto {
   @ApiProperty({ type: [Object] }) webhooks!: object[];
   @ApiProperty({ type: [Object] }) messages!: object[];
   @ApiProperty({ type: [Object] }) messageBatches!: object[];
+  @ApiProperty({ type: [Object] }) messageBatchResults!: object[];
   @ApiProperty({ type: [Object] }) templates!: object[];
   @ApiProperty({ type: [Object] }) baileysStoredMessages!: object[];
   @ApiProperty({ type: [Object] }) lidMappings!: object[];
@@ -485,6 +510,7 @@ export class MigrationTablesDto {
   @ApiProperty({ type: [Object] }) integrationDeliveryFailures!: object[];
   @ApiProperty({ type: [Object] }) statusUpdates!: object[];
   @ApiProperty({ type: [Object] }) automationRules!: object[];
+  @ApiProperty({ type: [Object] }) pacingChatSpellings!: object[];
 }
 
 /** Row count per table, with the same keys as {@link MigrationTablesDto}. */
@@ -493,6 +519,7 @@ export class TableCountsDto {
   @ApiProperty({ example: 1 }) webhooks!: number;
   @ApiProperty({ example: 1024 }) messages!: number;
   @ApiProperty({ example: 0 }) messageBatches!: number;
+  @ApiProperty({ example: 0 }) messageBatchResults!: number;
   @ApiProperty({ example: 3 }) templates!: number;
   @ApiProperty({ example: 512 }) baileysStoredMessages!: number;
   @ApiProperty({ example: 64 }) lidMappings!: number;
@@ -505,6 +532,7 @@ export class TableCountsDto {
   @ApiProperty({ example: 0 }) integrationDeliveryFailures!: number;
   @ApiProperty({ example: 5 }) statusUpdates!: number;
   @ApiProperty({ example: 2 }) automationRules!: number;
+  @ApiProperty({ example: 3 }) pacingChatSpellings!: number;
 }
 
 export class OmittedInlineMediaDto {

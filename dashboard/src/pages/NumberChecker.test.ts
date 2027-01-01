@@ -174,6 +174,8 @@ test('NumberChecker: switches to bulk / batch tab when clicked', () => {
 
 // The +91 rewrite is opt-in: `autoPrefix` is whether the box is ticked before the number is checked.
 for (const [raw, autoPrefix, expected] of [
+  ['00376 612 345', false, '376612345'],
+  ['00298 212345', true, '298212345'],
   ['+65 8123 4567', true, '6581234567'],
   ['0065 8123 4567', true, '6581234567'],
   ['+65 8123 4567', false, '6581234567'],
@@ -480,6 +482,28 @@ test('NumberChecker: the Message Tester button reads as a plain link, because it
   assert.ok(rtl.screen.getByRole('button', { name: 'Go to Message Tester' }));
 });
 
+// WhatsApp can hold an account under other digits than were typed: a number written without its country code can
+// be answered under the full one. The typed digits behind a plus sign named a number nobody has.
+test('NumberChecker: a registered number is shown as the number WhatsApp holds it under', async () => {
+  stubLookups(number => jsonResponse({ number, exists: true, whatsappId: '85291234567@c.us' }));
+  const { container } = renderComponent();
+  await rtl.screen.findByRole('option', { name: /Primary Session/ });
+  rtl.fireEvent.change(rtl.screen.getByPlaceholderText(/9876543210/), { target: { value: '91234567' } });
+  rtl.fireEvent.click(rtl.screen.getByRole('button', { name: 'Check' }));
+  await rtl.screen.findByText('Registered', { selector: '.nc-status-badge' });
+
+  const numberCell = (column: number) =>
+    container.querySelector('.nc-history-table tbody tr')?.children[column].querySelector('bdi')?.textContent;
+  assert.equal(container.querySelector('.nc-result-phone bdi')?.textContent, '+85291234567');
+  assert.equal(numberCell(0), '+85291234567');
+
+  rtl.fireEvent.click(rtl.screen.getByRole('tab', { name: /Bulk/i }));
+  rtl.fireEvent.change(rtl.screen.getByPlaceholderText(/9612345678/i), { target: { value: '91234567' } });
+  startBatch();
+  await rtl.screen.findByText('85291234567@c.us');
+  assert.equal(numberCell(1), '+85291234567');
+});
+
 test('NumberChecker: every number and id cell of both result tables is isolated as left-to-right', async () => {
   stubLookups(number =>
     number === '916581234567' ? jsonResponse({ number, exists: false, whatsappId: null }) : registered(number),
@@ -664,13 +688,19 @@ test('NumberChecker: CSV export neutralizes error formulas and releases its obje
   rtl.fireEvent.change(rtl.screen.getByPlaceholderText(/9612345678/i), { target: { value: '919999999999' } });
   rtl.fireEvent.click(rtl.screen.getByRole('button', { name: /Start Batch Check/i }));
   await rtl.screen.findByText('Failed', { selector: '.nc-status-badge' });
-  rtl.fireEvent.click(rtl.screen.getByRole('button', { name: /Export Results/i }));
-
-  assert.equal(downloads.length, 1);
-  assert.ok((await downloads[0].text()).includes(`"'=HYPERLINK(""https://example.com"",""lookup"")"`));
-  assert.equal(revoke.mock.callCount(), 1);
-  assert.deepEqual(revoke.mock.calls[0].arguments, ['blob:number-checker-csv']);
-  assert.equal(document.querySelector('a[download]'), null);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    rtl.fireEvent.click(rtl.screen.getByRole('button', { name: /Export Results/i }));
+    assert.equal(downloads.length, 1);
+    assert.ok((await downloads[0].text()).includes(`"'=HYPERLINK(""https://example.com"",""lookup"")"`));
+    assert.equal(revoke.mock.callCount(), 0);
+    t.mock.timers.tick(1_000);
+    assert.equal(revoke.mock.callCount(), 1);
+    assert.deepEqual(revoke.mock.calls[0].arguments, ['blob:number-checker-csv']);
+    assert.equal(document.querySelector('a[download]'), null);
+  } finally {
+    t.mock.timers.reset();
+  }
 });
 
 test('NumberChecker: the CSV carries each check as an ISO instant while the table shows the time of day', async t => {
@@ -1298,6 +1328,11 @@ test('NumberChecker: a lookup that gets no answer at all stops the batch before 
   await rtl.screen.findByText('Batch stopped', { selector: 'strong' });
   const notice = container.querySelector('.nc-batch-stopped')?.textContent ?? '';
   assert.match(notice, /The gateway did not answer\. Stopped at number 1 of 2\./);
+  assert.ok(rtl.screen.getByText(/^The backend server is unreachable\./), 'the row gives the words of the browser');
+  assert.ok(
+    rtl.screen.getByTitle(/^The backend server is unreachable\./),
+    'its tooltip gives the words of the browser',
+  );
   assert.deepEqual(lookups, ['911111111111']);
   assert.equal(rtl.screen.queryByText(/Completed checking/), null);
 });
@@ -1454,11 +1489,11 @@ async function retireSingleLookup(reason: SingleRetirement) {
     rtl.fireEvent.click(rtl.screen.getByText('Leave'));
     await rtl.screen.findByText('Elsewhere');
   } else if (reason === 'key-change') {
-    sessionStorage.setItem('openwa_api_key', SINGLE_KEY_B);
+    sessionStorage.setItem('openwa_api_key_id', SINGLE_KEY_B);
   } else {
-    sessionStorage.removeItem('openwa_api_key');
+    sessionStorage.removeItem('openwa_api_key_id');
     rtl.cleanup();
-    sessionStorage.setItem('openwa_api_key', SINGLE_KEY_B);
+    sessionStorage.setItem('openwa_api_key_id', SINGLE_KEY_B);
     renderRoutes();
     await rtl.screen.findByRole('option', { name: /Primary Session/ });
   }
@@ -1472,7 +1507,7 @@ for (const reason of ['route', 'key-change', 'logout-login'] as const) {
       const pictures: { path: string; key: string | null }[] = [];
       globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
         const path = String(input);
-        const key = new Headers(init?.headers).get('X-API-Key');
+        const key = sessionStorage.getItem('openwa_api_key_id');
         if (path.includes('/contacts/check/')) {
           checks.push({ path, key });
           return pending.promise;
@@ -1483,7 +1518,7 @@ for (const reason of ['route', 'key-change', 'logout-login'] as const) {
         }
         return defaultFetch(input, init);
       }) as typeof fetch;
-      sessionStorage.setItem('openwa_api_key', SINGLE_KEY_A);
+      sessionStorage.setItem('openwa_api_key_id', SINGLE_KEY_A);
       renderRoutes();
       await startSingleLookup();
       assert.deepEqual(checks, [
@@ -1527,12 +1562,12 @@ for (const reason of ['route', 'key-change', 'logout-login'] as const) {
         const path = String(input);
         if (path.includes('/contacts/check/')) return Promise.resolve(registered('6581234567'));
         if (path.includes('/profile-picture')) {
-          pictures.push({ path, key: new Headers(init?.headers).get('X-API-Key') });
+          pictures.push({ path, key: sessionStorage.getItem('openwa_api_key_id') });
           return pending.promise;
         }
         return defaultFetch(input, init);
       }) as typeof fetch;
-      sessionStorage.setItem('openwa_api_key', SINGLE_KEY_A);
+      sessionStorage.setItem('openwa_api_key_id', SINGLE_KEY_A);
       renderRoutes();
       await startSingleLookup();
       await rtl.waitFor(() =>
@@ -1580,7 +1615,7 @@ for (const answer of ['avatar', 'no-avatar', 'profile-failure', 'missing'] as co
         );
       }
       if (path.includes('/profile-picture')) {
-        pictures.push({ path, key: new Headers(init?.headers).get('X-API-Key') });
+        pictures.push({ path, key: sessionStorage.getItem('openwa_api_key_id') });
         return Promise.resolve(
           answer === 'profile-failure'
             ? jsonResponse({ message: 'Optional avatar unavailable' }, 500)
@@ -1589,7 +1624,7 @@ for (const answer of ['avatar', 'no-avatar', 'profile-failure', 'missing'] as co
       }
       return defaultFetch(input, init);
     }) as typeof fetch;
-    sessionStorage.setItem('openwa_api_key', SINGLE_KEY_A);
+    sessionStorage.setItem('openwa_api_key_id', SINGLE_KEY_A);
     renderComponent();
     await startSingleLookup();
     await rtl.screen.findByText(answer === 'missing' ? 'Not Registered' : 'Registered on WhatsApp', {
@@ -1679,4 +1714,33 @@ test('NumberChecker: single lookup history keeps ten recent distinct numbers', a
         .filter(number => number !== numbers[4]),
     ].map(number => `+${number}`),
   );
+});
+
+test('NumberChecker: same-tick double-click on Check fires only one single check request', async () => {
+  let releaseCheck!: () => void;
+  const checkGate = new Promise<void>(resolve => (releaseCheck = resolve));
+  let checkCalls = 0;
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.includes('/contacts/check/')) {
+      checkCalls += 1;
+      return checkGate.then(() => jsonResponse({ number: '6581234567', exists: true, whatsappId: '6581234567@c.us' }));
+    }
+    return defaultFetch(input, init);
+  }) as typeof fetch;
+
+  renderComponent();
+  await rtl.screen.findByRole('option', { name: /Primary Session/ });
+  rtl.fireEvent.change(rtl.screen.getByPlaceholderText(/9876543210/), { target: { value: '+65 8123 4567' } });
+  const checkBtn = rtl.screen.getByRole('button', { name: 'Check' });
+
+  rtl.act(() => {
+    rtl.fireEvent.click(checkBtn);
+    rtl.fireEvent.click(checkBtn);
+  });
+
+  await rtl.waitFor(() => assert.equal(checkCalls, 1));
+  releaseCheck();
+  await rtl.screen.findByText('Registered on WhatsApp');
+  assert.equal(checkCalls, 1, 'same-tick double-click fired duplicate checkNumber requests');
 });

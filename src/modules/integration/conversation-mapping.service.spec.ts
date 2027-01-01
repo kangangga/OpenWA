@@ -9,6 +9,13 @@ import { LidMapping } from '../../engine/identity/lid-mapping.entity';
 const inList = (value: string, cond?: FindOperator<string>): boolean =>
   cond === undefined || (cond.value as unknown as string[]).includes(value);
 
+const createLidStore = (table: Array<{ lid: string; phone: string; isReported: boolean }>): LidMappingStoreService =>
+  new LidMappingStoreService({
+    find: ({ where }: { where: { lid?: FindOperator<string>; phone?: FindOperator<string> } }) =>
+      Promise.resolve(table.filter(r => inList(r.lid, where.lid) && inList(r.phone, where.phone))),
+    findOne: ({ where }: { where: { lid: string } }) => Promise.resolve(table.find(r => r.lid === where.lid) ?? null),
+  } as unknown as Repository<LidMapping>);
+
 describe('ConversationMappingService', () => {
   let ds: DataSource;
   let service: ConversationMappingService;
@@ -91,6 +98,30 @@ describe('ConversationMappingService', () => {
       handoverState: 'human',
     });
     expect(await service.findHandoverForChat('sess-1', 'other-chat')).toBeNull();
+  });
+
+  // A takeover held by a plugin no longer there is served by nobody: it must not keep the others from the chat.
+  it('findHandoverForChat passes over a takeover held by a plugin the caller does not have', async () => {
+    await service.upsert({ sessionId: 'sess-1', chatId: 'chat-1', pluginId: 'relay', instanceId: 'i1' }, 'convA', {
+      handoverState: 'human',
+    });
+    await service.upsert({ sessionId: 'sess-1', chatId: 'chat-1', pluginId: 'gone', instanceId: 'i2' }, 'convB', {
+      handoverState: 'closed',
+    });
+    await ds.query(
+      `UPDATE "conversation_mappings" SET "updatedAt" = datetime('now', '+1 minute') WHERE "pluginId" = ?`,
+      ['gone'],
+    );
+
+    expect(await service.findHandoverForChat('sess-1', 'chat-1')).toEqual({
+      pluginId: 'gone',
+      handoverState: 'closed',
+    });
+    expect(await service.findHandoverForChat('sess-1', 'chat-1', id => id !== 'gone')).toEqual({
+      pluginId: 'relay',
+      handoverState: 'human',
+    });
+    expect(await service.findHandoverForChat('sess-1', 'chat-1', () => false)).toBeNull();
   });
 
   describe('findHandoverForChat across the lid and phone forms of one chat', () => {
@@ -246,17 +277,18 @@ describe('ConversationMappingService', () => {
     });
   });
 
-  it('releaseTakeovers hands a plugin back its chats and leaves the mappings and other plugins alone', async () => {
+  it('deleteForPlugin removes every row of the plugin, its takeovers with them, and leaves other plugins alone', async () => {
     await service.upsert(key, 'conv-1', { handoverState: 'human' });
     await service.upsert({ ...key, chatId: 'chat-2' }, 'conv-2', { handoverState: 'closed' });
+    await service.upsert({ ...key, sessionId: 'sess-2', instanceId: 'other-instance' }, 'conv-4');
     await service.upsert({ ...key, pluginId: 'other', chatId: 'chat-3' }, 'conv-3', { handoverState: 'human' });
     expect(await service.findHandoverForChat('sess-1', 'chat-1')).toMatchObject({ handoverState: 'human' });
 
-    await service.releaseTakeovers('chatwoot');
+    await service.deleteForPlugin('chatwoot');
 
     expect(await service.findHandoverForChat('sess-1', 'chat-1')).toBeNull();
     expect(await service.findHandoverForChat('sess-1', 'chat-2')).toBeNull();
-    expect((await service.get(key))?.providerConversationId).toBe('conv-1');
+    expect(await ds.getRepository(ConversationMapping).countBy({ pluginId: 'chatwoot' })).toBe(0);
     expect(await service.findHandoverForChat('sess-1', 'chat-3')).toMatchObject({
       pluginId: 'other',
       handoverState: 'human',
@@ -332,5 +364,387 @@ describe('ConversationMappingService', () => {
     // The forward-key collision is resolved in favor of sess-2's own (fresher) row; the stale one is gone.
     expect(await service.getByProvider('chatwoot', 'acct1', 'conv-1')).toBeNull();
     expect((await service.getByProvider('chatwoot', 'acct1', 'conv-2'))?.sessionId).toBe('sess-2');
+  });
+
+  describe('effectiveHandover across the lid and phone forms of one chat', () => {
+    const table = [
+      { lid: '111', phone: '628999', isReported: true },
+      { lid: '222', phone: '628999', isReported: true },
+    ];
+    let lidStore: LidMappingStoreService;
+    let repo: Repository<ConversationMapping>;
+    const baseKey: MappingKey = {
+      sessionId: 'sess-1',
+      chatId: '111@lid',
+      pluginId: 'chatwoot',
+      instanceId: 'acct1',
+    };
+    beforeEach(() => {
+      lidStore = createLidStore(table);
+      repo = ds.getRepository(ConversationMapping);
+      service = new ConversationMappingService(repo, lidStore);
+    });
+
+    it('returns human when requested row is closed and another form of the same instance is human', async () => {
+      await service.upsert(baseKey, 'conv-lid', { handoverState: 'closed' });
+      await service.upsert({ ...baseKey, chatId: '628999@c.us' }, 'conv-phone', { handoverState: 'human' });
+      const requested = await service.get(baseKey);
+      expect(requested?.handoverState).toBe('closed');
+      expect(await service.effectiveHandover(requested!)).toBe('human');
+    });
+
+    it('returns closed when requested row is bot and another form of the same instance is closed', async () => {
+      await service.upsert(baseKey, 'conv-lid');
+      await service.upsert({ ...baseKey, chatId: '628999@c.us' }, 'conv-phone', { handoverState: 'closed' });
+      const requested = await service.get(baseKey);
+      expect(requested?.handoverState).toBe('bot');
+      expect(await service.effectiveHandover(requested!)).toBe('closed');
+    });
+
+    it('ignores human rows belonging to another plugin, instance, or session', async () => {
+      await service.upsert(baseKey, 'conv-lid');
+      await service.upsert({ ...baseKey, chatId: '628999@c.us', pluginId: 'other-plugin' }, 'conv-other-p', {
+        handoverState: 'human',
+      });
+      await service.upsert({ ...baseKey, chatId: '628999@c.us', instanceId: 'acct2' }, 'conv-other-i', {
+        handoverState: 'human',
+      });
+      await service.upsert({ ...baseKey, chatId: '628999@c.us', sessionId: 'sess-2' }, 'conv-other-s', {
+        handoverState: 'human',
+      });
+      const requested = await service.get(baseKey);
+      expect(await service.effectiveHandover(requested!)).toBe('bot');
+    });
+
+    it('returns the row own handoverState when there are no sibling rows', async () => {
+      await service.upsert({ ...baseKey, chatId: 'solo@c.us' }, 'conv-solo-bot');
+      await service.upsert(baseKey, 'conv-lid-closed', { handoverState: 'closed' });
+      expect(await service.effectiveHandover((await service.get({ ...baseKey, chatId: 'solo@c.us' }))!)).toBe('bot');
+      expect(await service.effectiveHandover((await service.get(baseKey))!)).toBe('closed');
+    });
+
+    it('applies the same rule to a row loaded via getByProvider', async () => {
+      await service.upsert(baseKey, 'conv-lid', { handoverState: 'closed' });
+      await service.upsert({ ...baseKey, chatId: '222@lid' }, 'conv-lid-2', { handoverState: 'human' });
+      const row = await service.getByProvider('chatwoot', 'acct1', 'conv-lid');
+      expect(row?.chatId).toBe('111@lid');
+      expect(await service.effectiveHandover(row!)).toBe('human');
+    });
+
+    it('skips alias and repository queries when the requested row is already human', async () => {
+      await service.upsert(baseKey, 'conv-lid', { handoverState: 'human' });
+      await service.upsert({ ...baseKey, chatId: '628999@c.us' }, 'conv-phone', { handoverState: 'bot' });
+      const row = (await service.get(baseKey))!;
+      const repoFind = jest.spyOn(repo, 'find');
+      const lidLookup = jest.spyOn(lidStore, 'findPhoneForLid');
+
+      expect(await service.effectiveHandover(row)).toBe('human');
+      expect(repoFind).not.toHaveBeenCalled();
+      expect(lidLookup).not.toHaveBeenCalled();
+    });
+
+    it('gives human precedence over closed and bot across alias siblings', async () => {
+      await service.upsert(baseKey, 'conv-lid', { handoverState: 'bot' });
+      await service.upsert({ ...baseKey, chatId: '222@lid' }, 'conv-closed', { handoverState: 'closed' });
+      await service.upsert({ ...baseKey, chatId: '628999@c.us' }, 'conv-human', { handoverState: 'human' });
+      const requested = (await service.get(baseKey))!;
+      expect(await service.effectiveHandover(requested)).toBe('human');
+    });
+
+    it('cleans up mappings via deleteForSession, deleteForInstance, and cleanupDeletedTargets', async () => {
+      await service.upsert(baseKey, 'conv-1');
+      await service.upsert({ ...baseKey, sessionId: 'sess-2', chatId: '222@c.us' }, 'conv-2');
+      await service.upsert({ ...baseKey, instanceId: 'acct2', chatId: '333@c.us' }, 'conv-3');
+
+      expect(await service.deleteForSession('sess-2')).toBe(1);
+      expect(await service.get({ ...baseKey, sessionId: 'sess-2', chatId: '222@c.us' })).toBeNull();
+
+      expect(await service.deleteForInstance('chatwoot', 'acct2')).toBe(1);
+      expect(await service.get({ ...baseKey, instanceId: 'acct2', chatId: '333@c.us' })).toBeNull();
+
+      await service.upsert({ ...baseKey, sessionId: 'stale-sess', chatId: '444@c.us' }, 'conv-4');
+      await service.upsert({ ...baseKey, instanceId: 'stale-inst', chatId: '555@c.us' }, 'conv-5');
+      const cleaned = await service.cleanupDeletedTargets({
+        activeSessionIds: ['sess-1'],
+        activeInstances: [{ pluginId: 'chatwoot', instanceId: 'acct1' }],
+      });
+      expect(cleaned).toBe(2);
+      expect(await service.get(baseKey)).not.toBeNull();
+    });
+
+    it('cleanupDeletedTargets queries sessions and plugin_instances tables directly when explicit lists are omitted', async () => {
+      await ds.query(`CREATE TABLE IF NOT EXISTS "sessions" ("id" varchar PRIMARY KEY)`);
+      await ds.query(`INSERT INTO "sessions" ("id") VALUES ('sess-live')`);
+      await ds.query(
+        `INSERT INTO "plugin_instances" ("id", "pluginId", "instanceId", "secret", "enabled")
+         VALUES ('chatwoot:inst-live', 'chatwoot', 'inst-live', 'sec', 1)`,
+      );
+
+      // 1) Live session + live plugin_instance (even when old) -> MUST be preserved.
+      await service.upsert(
+        { sessionId: 'sess-live', chatId: '1@c.us', pluginId: 'chatwoot', instanceId: 'inst-live' },
+        'conv-live',
+      );
+      // 2) Deleted session + live instance (aged) -> MUST be pruned.
+      await service.upsert(
+        { sessionId: 'sess-deleted', chatId: '2@c.us', pluginId: 'chatwoot', instanceId: 'inst-live' },
+        'conv-dead-sess',
+      );
+      // 3) Live session + deleted instance (aged) -> MUST be pruned.
+      await service.upsert(
+        { sessionId: 'sess-live', chatId: '3@c.us', pluginId: 'chatwoot', instanceId: 'inst-deleted' },
+        'conv-dead-inst',
+      );
+      // 4) Deleted session + fresh updatedAt newer than cutoff -> MUST be preserved for re-pair window.
+      await service.upsert(
+        { sessionId: 'sess-deleted-recent', chatId: '4@c.us', pluginId: 'chatwoot', instanceId: 'inst-live' },
+        'conv-recent-dead',
+      );
+
+      const oldIso = new Date('2025-01-01T00:00:00.000Z').toISOString();
+      await ds.query(
+        `UPDATE "conversation_mappings" SET "updatedAt" = ? WHERE "providerConversationId" IN ('conv-live', 'conv-dead-sess', 'conv-dead-inst')`,
+        [oldIso],
+      );
+
+      const deleted = await service.cleanupDeletedTargets({
+        olderThan: new Date('2026-01-01T00:00:00.000Z'),
+      });
+      expect(deleted).toBe(2);
+      expect(
+        await service.get({ sessionId: 'sess-live', chatId: '1@c.us', pluginId: 'chatwoot', instanceId: 'inst-live' }),
+      ).not.toBeNull();
+      expect(
+        await service.get({
+          sessionId: 'sess-deleted',
+          chatId: '2@c.us',
+          pluginId: 'chatwoot',
+          instanceId: 'inst-live',
+        }),
+      ).toBeNull();
+      expect(
+        await service.get({
+          sessionId: 'sess-live',
+          chatId: '3@c.us',
+          pluginId: 'chatwoot',
+          instanceId: 'inst-deleted',
+        }),
+      ).toBeNull();
+      expect(
+        await service.get({
+          sessionId: 'sess-deleted-recent',
+          chatId: '4@c.us',
+          pluginId: 'chatwoot',
+          instanceId: 'inst-live',
+        }),
+      ).not.toBeNull();
+    });
+
+    it('cleanupDeletedTargets preserves session-keyed adapters (chatwoot-adapter), non-ingress plugins, and handles activeSessionIds: [] without olderThan', async () => {
+      await ds.query(`CREATE TABLE IF NOT EXISTS "sessions" ("id" varchar PRIMARY KEY)`);
+      await ds.query(`INSERT INTO "sessions" ("id") VALUES ('sess-live')`);
+      await ds.query(
+        `INSERT INTO "plugin_instances" ("id", "pluginId", "instanceId", "sessionScope", "secret", "enabled")
+         VALUES ('chatwoot-adapter:main', 'chatwoot-adapter', 'main', 'sess-live', 'sec', 1)`,
+      );
+
+      // Session-keyed adapter row (instanceId === sessionId while plugin_instances has instanceId='main').
+      await service.upsert(
+        { sessionId: 'sess-live', chatId: '10@c.us', pluginId: 'chatwoot-adapter', instanceId: 'sess-live' },
+        'conv-session-keyed',
+      );
+      // Non-ingress plugin row (no rows in plugin_instances for this pluginId).
+      await service.upsert(
+        { sessionId: 'sess-live', chatId: '11@c.us', pluginId: 'notes-plugin', instanceId: 'default' },
+        'conv-non-ingress',
+      );
+      // Orphaned instance row of an ingress-backed plugin.
+      await service.upsert(
+        { sessionId: 'sess-live', chatId: '12@c.us', pluginId: 'chatwoot-adapter', instanceId: 'deleted-inst' },
+        'conv-orphan-inst',
+      );
+
+      const oldIso = new Date('2025-01-01T00:00:00.000Z').toISOString();
+      await ds.query(`UPDATE "conversation_mappings" SET "updatedAt" = ?`, [oldIso]);
+
+      const deleted = await service.cleanupDeletedTargets({
+        olderThan: new Date('2026-01-01T00:00:00.000Z'),
+      });
+      expect(deleted).toBe(1);
+      expect(
+        await service.get({
+          sessionId: 'sess-live',
+          chatId: '10@c.us',
+          pluginId: 'chatwoot-adapter',
+          instanceId: 'sess-live',
+        }),
+      ).not.toBeNull();
+      expect(
+        await service.get({
+          sessionId: 'sess-live',
+          chatId: '11@c.us',
+          pluginId: 'notes-plugin',
+          instanceId: 'default',
+        }),
+      ).not.toBeNull();
+      expect(
+        await service.get({
+          sessionId: 'sess-live',
+          chatId: '12@c.us',
+          pluginId: 'chatwoot-adapter',
+          instanceId: 'deleted-inst',
+        }),
+      ).toBeNull();
+
+      // activeSessionIds: [] with no olderThan must delete all mappings without throwing TypeORMError.
+      const wiped = await service.cleanupDeletedTargets({ activeSessionIds: [] });
+      expect(wiped).toBe(2);
+    });
+
+    it('preserves operator-activated session-keyed rows when another concrete instance exists and prunes orphaned ingress rows when zero instances remain', async () => {
+      await ds.query('CREATE TABLE IF NOT EXISTS sessions (id VARCHAR PRIMARY KEY)');
+      await ds.query(
+        'CREATE TABLE IF NOT EXISTS plugin_instances (id VARCHAR PRIMARY KEY, "pluginId" VARCHAR NOT NULL, "instanceId" VARCHAR NOT NULL, "sessionScope" VARCHAR)',
+      );
+      await ds.query(`INSERT INTO sessions (id) VALUES ('sess-a'), ('sess-b')`);
+      // chatwoot-adapter has a concrete instance only for sess-b, while operator activated '*' globally.
+      await ds.query(
+        `INSERT INTO plugin_instances (id, "pluginId", "instanceId", "sessionScope", secret) VALUES ('cw:inst-b', 'chatwoot-adapter', 'inst-b', 'sess-b', 'test-secret-0123456789')`,
+      );
+      // direct-ingress has 0 rows in plugin_instances (sole instance deleted), but is loaded with manifest.ingress.
+      const loader = {
+        getAllPlugins: () => [
+          { manifest: { id: 'chatwoot-adapter', ingress: [{ route: 'cw' }] }, activeSessions: ['*'] },
+          { manifest: { id: 'direct-ingress', ingress: [{ route: 'di' }] }, activeSessions: [] },
+        ],
+        getPlugin: (id: string) =>
+          id === 'chatwoot-adapter'
+            ? { manifest: { id, ingress: [{ route: 'cw' }] }, activeSessions: ['*'] }
+            : id === 'direct-ingress'
+              ? { manifest: { id, ingress: [{ route: 'di' }] }, activeSessions: [] }
+              : undefined,
+        restorePendingIds: () => [],
+      };
+      const loaderAware = new ConversationMappingService(
+        ds.getRepository(ConversationMapping),
+        undefined,
+        loader as never,
+      );
+
+      await loaderAware.upsert(
+        { sessionId: 'sess-a', chatId: '1@c.us', pluginId: 'chatwoot-adapter', instanceId: 'sess-a' },
+        'cw-a',
+      );
+      await loaderAware.upsert(
+        { sessionId: 'sess-a', chatId: '2@c.us', pluginId: 'direct-ingress', instanceId: 'deleted-only-inst' },
+        'di-orphan',
+      );
+      await loaderAware.upsert(
+        { sessionId: 'sess-a', chatId: '3@c.us', pluginId: 'notes-plugin', instanceId: 'default' },
+        'notes-live',
+      );
+
+      const removed = await loaderAware.cleanupDeletedTargets();
+      expect(removed).toBe(1);
+      expect(
+        await loaderAware.get({
+          sessionId: 'sess-a',
+          chatId: '1@c.us',
+          pluginId: 'chatwoot-adapter',
+          instanceId: 'sess-a',
+        }),
+      ).not.toBeNull();
+      expect(
+        await loaderAware.get({
+          sessionId: 'sess-a',
+          chatId: '2@c.us',
+          pluginId: 'direct-ingress',
+          instanceId: 'deleted-only-inst',
+        }),
+      ).toBeNull();
+      expect(
+        await loaderAware.get({
+          sessionId: 'sess-a',
+          chatId: '3@c.us',
+          pluginId: 'notes-plugin',
+          instanceId: 'default',
+        }),
+      ).not.toBeNull();
+    });
+
+    it('findHandoverForChat matches @s.whatsapp.net and @c.us aliases even when lidMappingStore is absent', async () => {
+      const targetKey = {
+        sessionId: 'sess-1',
+        chatId: '628111@s.whatsapp.net',
+        pluginId: 'chatwoot',
+        instanceId: 'acct1',
+      };
+      await service.upsert(targetKey, 'conv-wa-net');
+      const saved = await service.get(targetKey);
+      await service.setHandover(saved!.id, 'human');
+
+      expect(await service.findHandoverForChat('sess-1', '628111@c.us')).toEqual({
+        pluginId: 'chatwoot',
+        handoverState: 'human',
+      });
+    });
+
+    it('preserves mappings for sessionScoped:false plugins and plugins with omitted activeSessions', async () => {
+      await ds.query('CREATE TABLE IF NOT EXISTS sessions (id VARCHAR PRIMARY KEY)');
+      await ds.query(
+        'CREATE TABLE IF NOT EXISTS plugin_instances (id VARCHAR PRIMARY KEY, "pluginId" VARCHAR NOT NULL, "instanceId" VARCHAR NOT NULL, "sessionScope" VARCHAR)',
+      );
+      await ds.query(`INSERT INTO sessions (id) VALUES ('sess-live')`);
+
+      const loader = {
+        getAllPlugins: () => [
+          { manifest: { id: 'global-ingress', sessionScoped: false, ingress: [{ route: 'gl' }] }, activeSessions: [] },
+          { manifest: { id: 'default-star-ingress', ingress: [{ route: 'ds' }] } },
+        ],
+        getPlugin: (id: string) =>
+          id === 'global-ingress'
+            ? {
+                manifest: { id: 'global-ingress', sessionScoped: false, ingress: [{ route: 'gl' }] },
+                activeSessions: [],
+              }
+            : id === 'default-star-ingress'
+              ? { manifest: { id: 'default-star-ingress', ingress: [{ route: 'ds' }] } }
+              : undefined,
+        restorePendingIds: () => [],
+      };
+      const loaderAware = new ConversationMappingService(
+        ds.getRepository(ConversationMapping),
+        undefined,
+        loader as never,
+      );
+
+      await loaderAware.upsert(
+        { sessionId: 'sess-live', chatId: '1@c.us', pluginId: 'global-ingress', instanceId: 'sess-live' },
+        'conv-global',
+      );
+      await loaderAware.upsert(
+        { sessionId: 'sess-live', chatId: '2@c.us', pluginId: 'default-star-ingress', instanceId: 'sess-live' },
+        'conv-star',
+      );
+
+      const removed = await loaderAware.cleanupDeletedTargets();
+      expect(removed).toBe(0);
+      expect(
+        await loaderAware.get({
+          sessionId: 'sess-live',
+          chatId: '1@c.us',
+          pluginId: 'global-ingress',
+          instanceId: 'sess-live',
+        }),
+      ).not.toBeNull();
+      expect(
+        await loaderAware.get({
+          sessionId: 'sess-live',
+          chatId: '2@c.us',
+          pluginId: 'default-star-ingress',
+          instanceId: 'sess-live',
+        }),
+      ).not.toBeNull();
+    });
   });
 });

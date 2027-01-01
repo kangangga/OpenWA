@@ -30,7 +30,8 @@ var (
 	// ErrNotFound is returned for a 404.
 	ErrNotFound = errors.New("openwa: not found")
 	// ErrConflict is returned for a 409: a conflicting state, typically a session that is not ready for the
-	// operation, or a keyed send that is pending or may already have been sent (see the error code).
+	// operation, or a keyed send that is pending or may already have been sent (see the error code). An album that
+	// went out in part is also a 409 (ALBUM_PARTIALLY_SENT): do not send it again whole.
 	ErrConflict = errors.New("openwa: conflict")
 	// ErrRateLimited is returned for a 429 (too many requests). The global rate
 	// limiter's 429 lifts when its window expires (seconds for the per-second
@@ -40,7 +41,10 @@ var (
 	// before RetryAfter, which then comes from the body: a few seconds when
 	// only sends still in flight caused it, the rest of the failure breaker's
 	// cooldown (SEND_PACING_BREAKER_COOLDOWN_MS, 15 minutes by default) after a
-	// run of send failures, otherwise up to the next UTC day.
+	// run of send failures, the end of the window during quiet hours, the rest
+	// of the minimum gap after the session's last send, up to an hour once the
+	// hourly cap is used up, otherwise up to the next UTC day. APIError.Reason
+	// names the rule that refused.
 	ErrRateLimited = errors.New("openwa: rate limited")
 	// ErrNotImplemented is returned for a 501 (the active engine does not
 	// support this operation).
@@ -53,7 +57,9 @@ var (
 	// throttle or timeout names its code in the message. It is retryable, but
 	// back off and retry later instead of at once: repeating a throttled
 	// request straight away prolongs the throttle. A catalog 503 can persist
-	// because WhatsApp may never answer that query, so bound any retry.
+	// because WhatsApp may never answer that query, and so can the 503 of
+	// deleting a channel post made before the gateway kept its server id, so
+	// bound any retry.
 	//
 	// On a send or a single write, a throttle turned the request away before it
 	// ran, so nothing was sent or applied. A send also sent nothing when its
@@ -98,6 +104,11 @@ type APIError struct {
 	// Code is the body's machine-readable "code" (e.g. "SEND_PACING_LIMITED"),
 	// when the body carries one.
 	Code string
+	// Reason is the body's "reason": with Code "SEND_PACING_LIMITED", the rule
+	// that refused the send ("daily_cap", "cold_daily_cap", "breaker_open",
+	// "quiet_hours", "min_gap" or "hourly_cap"; later gateways can add rules).
+	// Empty on every other error and from a gateway that does not send it.
+	Reason string
 	// RetryAfter is how long to wait before retrying: the body's
 	// retryAfterSeconds when present, else the Retry-After header (seconds or
 	// an HTTP date). Zero when the response names no delay. A delay too long
@@ -179,6 +190,7 @@ func parseAPIError(status int, raw []byte, context string, header http.Header) *
 		Header:     header,
 	}
 	apiErr.Code, _ = fields["code"].(string)
+	apiErr.Reason, _ = fields["reason"].(string)
 	// The body's retryAfterSeconds wins: send pacing puts its wait (possibly
 	// hours) only there, and a header added by a proxy must not shorten it.
 	if secs, ok := fields["retryAfterSeconds"].(float64); ok && secs >= 0 {

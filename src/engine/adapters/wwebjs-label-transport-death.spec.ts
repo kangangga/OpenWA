@@ -1,4 +1,3 @@
-import { NotFoundException } from '@nestjs/common';
 import type { Client } from 'whatsapp-web.js';
 import { WwebjsLabels } from './wwebjs-labels';
 import { createLogger } from '../../common/services/logger.service';
@@ -7,9 +6,9 @@ import { EngineTransportError } from '../../common/errors/engine-transport.error
 
 /**
  * Three label reads had no error handling on the page call at all, so a dead page was both an opaque
- * 500 and a death the session was never told about; the label write saw only the `[LT01] Only
- * Whatsapp business` case and passed everything else through raw. getChatsByLabel in the same file
- * already made the split, which is why one label read answered 503 and the neighbouring ones 500.
+ * 500 and a death the session was never told about, and the label write passed one through raw.
+ * getChatsByLabel in the same file already made the split, which is why one label read answered 503 and
+ * the neighbouring ones 500.
  */
 const logger = createLogger('wwebjs-label-transport-death.spec');
 
@@ -27,8 +26,7 @@ describe('label operations distinguish a dead page from an ordinary failure', ()
           ? jest.fn().mockRejectedValue(reject)
           : jest.fn().mockResolvedValue([]),
       getChatById: jest.fn().mockResolvedValue(chat),
-      addOrRemoveLabels:
-        op === 'changeChatLabel' ? jest.fn().mockRejectedValue(reject) : jest.fn().mockResolvedValue(undefined),
+      pupPage: { evaluate: rejects('changeChatLabel') },
     };
     const reportIfPageTransportError = jest.fn();
     const host = {
@@ -69,14 +67,6 @@ describe('label operations distinguish a dead page from an ordinary failure', ()
     expect(reportIfPageTransportError).not.toHaveBeenCalled();
   });
 
-  // The label write's one bespoke mapping must survive the guard: a personal account still gets the
-  // "not a Business account" refusal rather than a transport failure.
-  it('still maps the page-side LT01 refusal to the unsupported error', async () => {
-    const { labels } = makeLabels('changeChatLabel', new Error('[LT01] Only Whatsapp business'));
-
-    await expect(labels.addLabelToChat('628123@c.us', '7')).rejects.toThrow(/business/i);
-  });
-
   // Client.getLabelById never resolves null for an unknown id (its page code serializes undefined),
   // so the adapter picks from the list; a missing id, or any id on a personal account, is null (404).
   it('getLabelById resolves a listed label and null for an unknown one', async () => {
@@ -96,14 +86,9 @@ describe('label operations distinguish a dead page from an ordinary failure', ()
     await expect(labels.getLabelById('5')).resolves.toBeNull();
   });
 
-  // Client.getChatById resolves undefined for a chat the page cannot resolve; dereferencing it was a
-  // TypeError, a 500 on GET and on both chat-label writes that read the current set first. The read
-  // answers an empty set, but a write must not: upstream resolves it as a silent no-op.
-  it('reads an unresolved chat as unlabelled and refuses to write to it', async () => {
-    const client = {
-      getChatById: jest.fn().mockResolvedValue(undefined),
-      addOrRemoveLabels: jest.fn().mockResolvedValue(undefined),
-    };
+  // Client.getChatById resolves undefined for a chat the page cannot resolve; dereferencing it was a TypeError, a 500.
+  it('reads an unresolved chat as unlabelled', async () => {
+    const client = { getChatById: jest.fn().mockResolvedValue(undefined) };
     const host = {
       ensureReady: jest.fn(),
       getClient: () => client as unknown as Client,
@@ -114,8 +99,5 @@ describe('label operations distinguish a dead page from an ordinary failure', ()
     const labels = new WwebjsLabels(host);
 
     await expect(labels.getChatLabels('628999@c.us')).resolves.toEqual([]);
-    await expect(labels.addLabelToChat('628999@c.us', '7')).rejects.toBeInstanceOf(NotFoundException);
-    await expect(labels.removeLabelFromChat('628999@c.us', '7')).rejects.toBeInstanceOf(NotFoundException);
-    expect(client.addOrRemoveLabels).not.toHaveBeenCalled();
   });
 });

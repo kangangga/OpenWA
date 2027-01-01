@@ -15,6 +15,9 @@ import type { HookManager } from '../../core/hooks';
 import type { StatusStoreService } from '../status-store/status-store.service';
 import type { SessionLidResolver } from './session-lid-resolver.service';
 
+// The waits below are deadlines, not counts of turns, and a PostgreSQL round trip on a busy runner can take seconds.
+jest.setTimeout(60_000);
+
 /**
  * Baileys' event buffer merges a 1:1 ack that lands within about 100 ms of a message's own upsert into that
  * upsert, as `status` (and `messageTimestamp`), and raises no messages.update for it. This runs the adapter's
@@ -26,6 +29,8 @@ import type { SessionLidResolver } from './session-lid-resolver.service';
 const SESSION = 's1';
 const CHAT = '6281111111111@s.whatsapp.net';
 const SELF = '6280000000000@s.whatsapp.net';
+const GROUP = '120363000000000001@g.us';
+const MEMBER = '111111111111111@lid';
 
 type Pending = { promise: Promise<void>; release: () => void };
 const gate = (): Pending => {
@@ -37,10 +42,10 @@ const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(r
 const settle = async (): Promise<void> => {
   for (let i = 0; i < 10; i++) await new Promise(resolve => setImmediate(resolve));
 };
-/** Polls until `read` answers `expected` or two seconds pass; a PostgreSQL write takes real time to land. */
+/** Polls until `read` answers `expected` or the deadline passes; a PostgreSQL write takes real time to land. */
 const eventually = async <T>(read: () => Promise<T>, expected: T): Promise<T> => {
   let last = await read();
-  for (const start = Date.now(); last !== expected && Date.now() - start < 2000;) {
+  for (const start = Date.now(); last !== expected && Date.now() - start < 30_000;) {
     await pause(20);
     last = await read();
   }
@@ -64,6 +69,7 @@ describe('an ack merged into a message upsert reaches the stored row', () => {
   let hookGate: Promise<void> | undefined;
   let storedReadGate: Promise<void> | undefined;
   let retries: Array<ReturnType<typeof setTimeout>>;
+  let dispatch: jest.Mock;
   const engine = { tag: 'merged-ack' } as unknown as IWhatsAppEngine;
 
   beforeEach(async () => {
@@ -100,6 +106,7 @@ describe('an ack merged into a message upsert reaches the stored row', () => {
     hookGate = undefined;
     storedReadGate = undefined;
     ownSends = new Set();
+    dispatch = jest.fn().mockResolvedValue(undefined);
 
     const engines = new EngineRegistry();
     engines.set(SESSION, engine);
@@ -112,7 +119,7 @@ describe('an ack merged into a message upsert reaches the stored row', () => {
         emitMessageSent: jest.fn(),
         emitMessageAck: jest.fn(),
       } as unknown as EventsGateway,
-      { dispatch: jest.fn().mockResolvedValue(undefined) } as unknown as WebhookService,
+      { dispatch } as unknown as WebhookService,
       {
         // A slow hook chain holds the commit of a message, as a plugin on message:sent can.
         execute: jest.fn(async (_event: string, data: unknown) => {
@@ -145,7 +152,7 @@ describe('an ack merged into a message upsert reaches the stored row', () => {
       putStoredMessage: () => undefined,
       updateStoredMessage: () => undefined,
       removeStoredMessage: () => undefined,
-      getOnMessage: () => undefined,
+      getOnMessage: () => (message, ticket) => projector.handleInboundMessage(SESSION, engine, message, ticket),
       getOnMessageCreate: () => (message, ticket) => projector.handleOwnSendEcho(SESSION, engine, message, ticket),
       getOnMessageRevoked: () => undefined,
       getOnMessageEdited: () => undefined,
@@ -154,10 +161,12 @@ describe('an ack merged into a message upsert reaches the stored row', () => {
       getOnMessageReceipt: () => undefined,
       getOnGroupEvent: () => undefined,
       getOnEventResponse: () => undefined,
+      getOnPollVote: () => undefined,
       findContact: () => null,
       getOnCall: () => undefined,
       getOnPresenceUpdate: () => undefined,
       getOnCallOutcome: () => undefined,
+      readGroupRoster: () => Promise.resolve([[MEMBER]]),
       // As the session wiring installs it: PostgreSQL only.
       getAdmitInbound: () => (projector.holdsInbound ? a => projector.admitInbound(SESSION, engine, a) : undefined),
     };
@@ -187,6 +196,20 @@ describe('an ack merged into a message upsert reaches the stored row', () => {
 
   const statusOf = async (id: string): Promise<MessageStatus | undefined> =>
     (await repo.findOne({ where: { sessionId: SESSION, waMessageId: id } }))?.status;
+
+  /** The events dispatched to webhooks, in order. */
+  const dispatched = (): string[] => (dispatch.mock.calls as Array<[string, string]>).map(c => c[1]);
+
+  /** A message's own event and its acks, in the order they were dispatched to webhooks. */
+  const sentAndAcks = (): string[] =>
+    (dispatch.mock.calls as Array<[string, string, { status?: string }]>)
+      .filter(c => c[1] === 'message.sent' || c[1] === 'message.ack')
+      .map(c => (c[1] === 'message.ack' ? `ack ${String(c[2].status)}` : 'sent'));
+  /** Polls until that many of them went out; a PostgreSQL write takes real time to land. */
+  const announced = async (count: number): Promise<string[]> => {
+    await eventually(() => Promise.resolve(sentAndAcks().length >= count), true);
+    return sentAndAcks();
+  };
 
   /** The row the REST send leaves once the engine accepted the message. */
   const sentRow = (id: string): Promise<Message> =>
@@ -283,6 +306,135 @@ describe('an ack merged into a message upsert reaches the stored row', () => {
     await settle();
 
     expect(await eventually(() => statusOf('PHONE2'), MessageStatus.DELIVERED)).toBe(MessageStatus.DELIVERED);
+  });
+
+  // The ack of a message the phone sent can come on its own while the message is still being processed (its media
+  // is fetched), for longer than the one retry the projector gives an ack that found no row.
+  it.each([
+    [3, MessageStatus.DELIVERED],
+    [4, MessageStatus.READ],
+  ])('advances a message the phone typed when status %i comes while it is processed', async (status, expected) => {
+    const slow = gate();
+    storedReadGate = slow.promise;
+
+    events.handleMessagesUpsert(mergedUpsert('PHONE4', true, 2));
+    await settle();
+    events.handleMessagesUpdate([{ key: { id: 'PHONE4', remoteJid: CHAT, fromMe: true }, update: { status } }]);
+    await pause(ACK_RECONCILE_DELAY_MS + 150);
+    expect(await statusOf('PHONE4')).toBeUndefined();
+    // Not told ahead of the message, which no one has heard of yet.
+    expect(sentAndAcks()).toEqual([]);
+    slow.release();
+    await settle();
+
+    expect(await eventually(() => statusOf('PHONE4'), expected)).toBe(expected);
+    expect(await announced(2)).toEqual(['sent', `ack ${expected}`]);
+  });
+
+  // Baileys raises no ack for a group message: it is told from the members' receipts, which can come as early.
+  it('advances a group message the phone typed when its members received it while it is processed', async () => {
+    const slow = gate();
+    storedReadGate = slow.promise;
+    const key = { id: 'GROUP1', remoteJid: GROUP, fromMe: true };
+
+    events.handleMessagesUpsert({
+      type: 'append',
+      messages: [{ key, message: { conversation: 'hi' }, messageTimestamp: 1_700_000_100, status: 2 }],
+    });
+    await settle();
+    events.handleMessageReceiptUpdate([{ key, receipt: { userJid: MEMBER, receiptTimestamp: 1_700_000_101 } }]);
+    await pause(ACK_RECONCILE_DELAY_MS + 150);
+    expect(await statusOf('GROUP1')).toBeUndefined();
+    expect(sentAndAcks()).toEqual([]);
+    slow.release();
+    await settle();
+
+    expect(await eventually(() => statusOf('GROUP1'), MessageStatus.DELIVERED)).toBe(MessageStatus.DELIVERED);
+    expect(await announced(2)).toEqual(['sent', 'ack delivered']);
+  });
+
+  // The buffer that merges a one-to-one ack into the upsert merges the members' receipts into it too.
+  it('advances a group message the phone typed when the receipts of its members came merged into it', async () => {
+    const slow = gate();
+    storedReadGate = slow.promise;
+    const key = { id: 'GROUP2', remoteJid: GROUP, fromMe: true };
+
+    events.handleMessagesUpsert({
+      type: 'append',
+      messages: [
+        {
+          key,
+          message: { conversation: 'hi' },
+          messageTimestamp: 1_700_000_100,
+          status: 2,
+          userReceipt: [{ userJid: MEMBER, receiptTimestamp: 1_700_000_101 }],
+        },
+      ],
+    });
+    await pause(ACK_RECONCILE_DELAY_MS + 150);
+    expect(await statusOf('GROUP2')).toBeUndefined();
+    expect(sentAndAcks()).toEqual([]);
+    slow.release();
+    await settle();
+
+    expect(await eventually(() => statusOf('GROUP2'), MessageStatus.DELIVERED)).toBe(MessageStatus.DELIVERED);
+    expect(await announced(2)).toEqual(['sent', 'ack delivered']);
+  });
+
+  // Control: an ack that comes once the message was handed on finds it.
+  it('advances a message the phone typed when its ack comes after it was processed', async () => {
+    events.handleMessagesUpsert(mergedUpsert('PHONE5', true, 2));
+    await settle();
+    expect(await eventually(() => statusOf('PHONE5'), MessageStatus.SENT)).toBe(MessageStatus.SENT);
+    events.handleMessagesUpdate([{ key: { id: 'PHONE5', remoteJid: CHAT, fromMe: true }, update: { status: 3 } }]);
+    await settle();
+
+    expect(await eventually(() => statusOf('PHONE5'), MessageStatus.DELIVERED)).toBe(MessageStatus.DELIVERED);
+    expect(await announced(2)).toEqual(['sent', 'ack delivered']);
+  });
+
+  // Baileys keys a receipt that names no recipient as one of an own message, whoever sent the message it names.
+  it.each([
+    ['a message received from a contact', CHAT, true],
+    ['a channel post', '120363000000000001@newsletter', true],
+    ['a channel post that has no stored row', '120363000000000001@newsletter', false],
+  ])('neither advances nor announces %s when a receipt names it', async (_what, chat, stored) => {
+    if (stored) {
+      await repo.save(
+        repo.create({
+          sessionId: SESSION,
+          waMessageId: 'IN1',
+          chatId: chat,
+          from: chat,
+          to: SELF,
+          body: 'hi',
+          type: 'text',
+          direction: MessageDirection.INCOMING,
+          timestamp: 1_700_000_000,
+          status: MessageStatus.SENT,
+        }),
+      );
+    }
+    events.handleMessagesUpdate([{ key: { id: 'IN1', remoteJid: chat, fromMe: true }, update: { status: 4 } }]);
+    await pause(ACK_RECONCILE_DELAY_MS + 150);
+
+    expect(await statusOf('IN1')).toBe(stored ? MessageStatus.SENT : undefined);
+    expect(dispatched()).toEqual([]);
+  });
+
+  it('neither advances nor announces a received message when a receipt names it while its hooks run', async () => {
+    const slow = gate();
+    hookGate = slow.promise;
+    events.handleMessagesUpsert({ ...mergedUpsert('IN2', false, 2), type: 'notify' });
+    await settle();
+    events.handleMessagesUpdate([{ key: { id: 'IN2', remoteJid: CHAT, fromMe: true }, update: { status: 4 } }]);
+    await settle();
+    slow.release();
+
+    expect(await eventually(() => statusOf('IN2').then(Boolean), true)).toBe(true);
+    await pause(ACK_RECONCILE_DELAY_MS + 150);
+    expect(await statusOf('IN2')).toBe(MessageStatus.SENT);
+    expect(dispatched()).toEqual(['message.received']);
   });
 
   it('leaves a message the phone typed at sent when it carries no ack', async () => {

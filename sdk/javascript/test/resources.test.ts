@@ -379,6 +379,17 @@ describe('StatusResource — nested media bodies', () => {
     expect(res.contentType).toBe('image/png');
   });
 
+  it('storeMedia posts to the media route of the message and answers what is stored', async () => {
+    const t = new MockTransport().on('POST', /\/messages\/c1\/m1\/media$/, {
+      body: { mimetype: 'image/jpeg', sizeBytes: 48213, fetched: true },
+    });
+    const res = await client(t).messages.storeMedia('s', 'c1', 'm1');
+    expect(t.lastCall!.method).toBe('POST');
+    expect(t.lastCall!.url).toBe('http://x/api/sessions/s/messages/c1/m1/media');
+    expect(t.lastCall!.body).toBeUndefined();
+    expect(res).toEqual({ mimetype: 'image/jpeg', sizeBytes: 48213, fetched: true });
+  });
+
   it('media fetches the stored status bytes with their content type', async () => {
     const t = new MockTransport().on('GET', /\/status\/w1\/media$/, { text: 'PNG_BYTES', contentType: 'image/png' });
     const res = await client(t).status.media('s', 'w1');
@@ -416,6 +427,33 @@ describe('ChatsResource last-message metadata', () => {
     const chats = await client(t).chats.list('s');
     expect(chats[0].lastMessageType).toBe('image');
     expect(chats[1].lastMessageType).toBeUndefined();
+  });
+
+  it('keeps false apart from an omitted lastMessageFromMe', async () => {
+    const t = new MockTransport().on('GET', /\/chats$/, {
+      body: [
+        { id: 'own@c.us', lastMessageFromMe: true },
+        { id: 'theirs@c.us', lastMessageFromMe: false },
+        { id: 'empty@c.us' },
+      ],
+    });
+    const chats = await client(t).chats.list('s');
+    expect(chats.map(c => c.lastMessageFromMe)).toEqual([true, false, undefined]);
+  });
+});
+
+describe('ChatsResource phone of a privacy-id chat', () => {
+  it('keeps the phone the server lists and leaves a chat without one with none', async () => {
+    const t = new MockTransport().on('GET', /\/chats$/, {
+      body: [
+        { id: '262813461250072@lid', name: '', phone: '15550006666' },
+        { id: '15550001111@c.us', name: 'Alice' },
+      ],
+    });
+    const chats = await client(t).chats.list('s');
+    expect(chats[0].phone).toBe('15550006666');
+    expect(chats[0].name).toBe('');
+    expect(chats[1].phone).toBeUndefined();
   });
 });
 

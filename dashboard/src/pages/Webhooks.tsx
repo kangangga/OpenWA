@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Plus,
@@ -13,15 +13,16 @@ import {
   Filter,
   X,
 } from 'lucide-react';
-import { webhookApi, type Webhook, type WebhookFilters, type WebhookFilterCondition } from '../services/api';
+import { webhookApi, type UpdateWebhookRequest, type Webhook, type WebhookFilters } from '../services/api';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import { availableEventNames } from '../utils/webhookEvents';
-import { filterValueLabel } from '../utils/enumLabels';
+import { conditionSummary } from '../utils/enumLabels';
 import { buildHeaderMap, generateSecret, secretError, type HeaderRow } from '../utils/webhookAuth';
 import { copyToClipboard } from '../utils/clipboard';
 import { filtersIncomplete } from '../utils/webhookFilters';
 import { isComposingKey } from '../utils/composition';
 import { isHttpMediaUrl } from '../utils/bulkMedia';
+import { wordReadError } from '../utils/timeoutText';
 import { useRole } from '../hooks/useRole';
 import { useToast } from '../hooks/useToast';
 import {
@@ -44,24 +45,6 @@ const supportsFilters = (events: string[]) => events.some(e => e === '*' || e.st
 // condition starts as "sender is" with none, so an untouched one would come back as a raw error.
 const filtersInvalid = (events: string[], filters: WebhookFilters | null | undefined) =>
   supportsFilters(events) && filtersIncomplete(filters);
-
-type TFn = ReturnType<typeof useTranslation>['t'];
-
-// One-line, human-readable summary of a condition for the badge popover, reusing the FilterBuilder labels.
-function conditionSummary(c: WebhookFilterCondition, t: TFn): string {
-  const field = t(`webhooks.filters.fields.${c.field}`, { defaultValue: c.field });
-  const operator = t(`webhooks.filters.operators.${c.operator}`, { defaultValue: c.operator });
-  let value: string;
-  if (typeof c.value === 'boolean') {
-    value = c.value ? t('webhooks.filters.yes') : t('webhooks.filters.no');
-  } else if (Array.isArray(c.value)) {
-    value = c.value.map(v => filterValueLabel(t, c.field, v)).join(', ');
-  } else {
-    value = `"${c.value}"`;
-  }
-  const caseNote = c.caseSensitive ? ` · ${t('webhooks.filters.caseSensitive')}` : '';
-  return `${field} ${operator} ${value}${caseNote}`;
-}
 
 // Filters badge with a hover/focus popover listing the configured conditions. The popover is
 // fixed-positioned from the badge's rect so the card's `overflow: hidden` doesn't clip it.
@@ -88,9 +71,10 @@ function FilterBadge({ filters }: { filters: WebhookFilters }) {
     });
   }, [anchor]);
 
-  // Escape puts the popover away without moving the pointer or focus, whether hover or focus opened it.
+  // Escape puts the popover away without moving the pointer or focus, whether hover or focus opened it. Bound as the
+  // popover is committed: a hover is no discrete event, so a passive effect would bind after it is on screen.
   const isOpen = anchor !== null;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!isOpen) return;
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || isComposingKey(event) || event.defaultPrevented) return;
@@ -215,6 +199,7 @@ function SecretField({
         disabled={disabled || !value}
         onClick={async () => {
           if (await copyToClipboard(value)) toast.success(t('webhooks.auth.secretCopied'));
+          else toast.error(t('common.copyFailed'));
         }}
       >
         {t('webhooks.auth.copySecret')}
@@ -231,11 +216,15 @@ const emptyEditAuth = { secret: '', removeSecret: false, replaceHeaders: false, 
 export function Webhooks() {
   const { t } = useTranslation();
   useDocumentTitle(t('webhooks.title'));
-  const { canWrite } = useRole();
+  const { canWrite, deniedPermissions = [] } = useRole();
   // GET /webhooks is OPERATOR-only and the gateway records every refusal as a failed authentication, so a key
-  // that cannot write is not sent it.
+  // that cannot write is not sent it. For the same reason a key blocked from sessions:read is not sent the session
+  // list (it only names the cards' sessions and feeds Add webhook's picker, so Add webhook is not offered either),
+  // nor one blocked from the chat list's capabilities the chats behind the filter suggestions.
   const { data: webhooks = [], isLoading: loadingWebhooks, error: webhooksError } = useWebhooksQuery(canWrite);
-  const { data: sessions = [] } = useSessionsQuery();
+  const canReadSessions = !deniedPermissions.includes('sessions:read');
+  const canReadChats = !deniedPermissions.includes('chats:read') && !deniedPermissions.includes('messages:read');
+  const { data: sessions = [] } = useSessionsQuery(undefined, canReadSessions);
   const loading = loadingWebhooks;
   const createMutation = useCreateWebhookMutation();
   const updateMutation = useUpdateWebhookMutation();
@@ -244,7 +233,19 @@ export function Webhooks() {
   const [showEditModal, setShowEditModal] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{ sessionId: string; id: string; url: string } | null>(null);
-  const [editWebhook, setEditWebhook] = useState<Webhook | null>(null);
+  // `unsure` is what a save without an answer sent.
+  const [editWebhook, setEditWebhook] = useState<(Webhook & { stored: Webhook; unsure?: UpdateWebhookRequest }) | null>(
+    null,
+  );
+  // A URL and filters that are as they are stored are neither checked nor sent: a webhook can be stored with some this
+  // form would refuse, and it still has to be possible to switch it off. What a save without an answer sent can be
+  // stored by now, so it is sent again even when it was put back.
+  const editUrlChanged =
+    !!editWebhook && (editWebhook.url !== editWebhook.stored.url || editWebhook.unsure?.url !== undefined);
+  const editFiltersChanged =
+    !!editWebhook &&
+    (JSON.stringify(editWebhook.filters ?? null) !== JSON.stringify(editWebhook.stored.filters ?? null) ||
+      editWebhook.unsure?.filters !== undefined);
   const [newWebhook, setNewWebhook] = useState<{
     url: string;
     events: string[];
@@ -253,14 +254,23 @@ export function Webhooks() {
   }>({ url: '', events: ['message.received'], sessionId: '', filters: null });
   const [newAuth, setNewAuth] = useState(emptyNewAuth);
   const [editAuth, setEditAuth] = useState(emptyEditAuth);
+  // Of whichever modal is open, as the filter editor of a closed one is gone.
+  const [filterTextsLeft, setFilterTextsLeft] = useState(0);
   // Webhooks whose test delivery is in flight. One id per webhook, so testing another neither ends this
   // one's spinner nor lets a second click send a duplicate delivery.
   const [testingIds, setTestingIds] = useState<ReadonlySet<string>>(new Set());
+  const creatingRef = useRef(false);
+  const deletingRef = useRef(false);
+  const editingRef = useRef(false);
+  const testingIdsRef = useRef(new Set<string>());
   const toast = useToast();
 
   // Single source for the contact/group autocomplete in whichever modal is open.
   const activeSessionId = showEditModal ? (editWebhook?.sessionId ?? '') : newWebhook.sessionId;
-  const { data: chats = [] } = useSessionChatsQuery(activeSessionId, showCreateModal || showEditModal);
+  const { data: chats = [] } = useSessionChatsQuery(
+    activeSessionId,
+    canReadChats && (showCreateModal || showEditModal),
+  );
 
   const eventDescription = (name: string) => {
     if (name === '*') return t('webhooks.eventDescriptions.all');
@@ -276,15 +286,17 @@ export function Webhooks() {
     (editAuth.removeSecret ? null : secretError(editAuth.secret)) ??
     (editAuth.replaceHeaders && !editHeaders.ok ? editHeaders.error : null);
   // The gateway takes an http(s) URL of at most 2048 code points (webhook.dto.ts). A production gateway answers anything
-  // else with a bare "Bad Request" that names no field, and a URL stored before the scheme was required fails each edit.
+  // else with a bare "Bad Request" that names no field.
   const urlError = (url: string): string | null => {
     if (!url.trim()) return null;
-    if (!isHttpMediaUrl(url)) return t('webhooks.urlInvalid');
+    if (/[\s<>]/.test(url) || !isHttpMediaUrl(url) || new URL(url).hostname.includes('_')) {
+      return t('webhooks.urlInvalid');
+    }
     const count = [...url].length;
     return count > 2048 ? t('common.fieldTooLong', { max: 2048, count }) : null;
   };
   const newUrlError = urlError(newWebhook.url);
-  const editUrlError = editWebhook ? urlError(editWebhook.url) : null;
+  const editUrlError = editWebhook && editUrlChanged ? urlError(editWebhook.url) : null;
   const canCreate =
     !createMutation.isPending &&
     !!newWebhook.url.trim() &&
@@ -292,19 +304,24 @@ export function Webhooks() {
     !!newWebhook.sessionId &&
     newWebhook.events.length > 0 &&
     !filtersInvalid(newWebhook.events, newWebhook.filters) &&
+    filterTextsLeft === 0 &&
     !newAuthError;
+  const editFiltersInvalid =
+    !!editWebhook && editFiltersChanged && filtersInvalid(editWebhook.events, editWebhook.filters);
   const canSave =
     !!editWebhook &&
     !updateMutation.isPending &&
     !!editWebhook.url.trim() &&
     !editUrlError &&
     editWebhook.events.length > 0 &&
-    !filtersInvalid(editWebhook.events, editWebhook.filters) &&
+    !editFiltersInvalid &&
+    filterTextsLeft === 0 &&
     !editAuthError;
 
   const handleCreate = async () => {
     // The gateway saves every create it receives, so a double click would register the webhook twice.
-    if (!canCreate) return;
+    if (creatingRef.current || !canCreate) return;
+    creatingRef.current = true;
     try {
       await createMutation.mutateAsync({
         sessionId: newWebhook.sessionId,
@@ -326,6 +343,8 @@ export function Webhooks() {
           message: err instanceof Error ? err.message : t('common.unknownError'),
         }),
       );
+    } finally {
+      creatingRef.current = false;
     }
   };
 
@@ -336,7 +355,8 @@ export function Webhooks() {
 
   const handleDelete = async () => {
     // A second click would send a second DELETE, which finds the row gone and reports a failure.
-    if (!deleteTarget || deleteMutation.isPending) return;
+    if (deletingRef.current || !deleteTarget || deleteMutation.isPending) return;
+    deletingRef.current = true;
     try {
       await deleteMutation.mutateAsync({ sessionId: deleteTarget.sessionId, id: deleteTarget.id });
       setShowDeleteModal(false);
@@ -348,10 +368,14 @@ export function Webhooks() {
           message: err instanceof Error ? err.message : t('common.unknownError'),
         }),
       );
+    } finally {
+      deletingRef.current = false;
     }
   };
 
   const handleTest = async (sessionId: string, id: string) => {
+    if (testingIdsRef.current.has(id)) return;
+    testingIdsRef.current.add(id);
     setTestingIds(current => new Set(current).add(id));
     try {
       const result = await webhookApi.test(sessionId, id);
@@ -371,6 +395,7 @@ export function Webhooks() {
         }),
       );
     } finally {
+      testingIdsRef.current.delete(id);
       setTestingIds(current => {
         const next = new Set(current);
         next.delete(id);
@@ -380,39 +405,43 @@ export function Webhooks() {
   };
 
   const openEdit = (webhook: Webhook) => {
-    setEditWebhook({ ...webhook });
+    setEditWebhook({ ...webhook, stored: webhook });
     setEditAuth(emptyEditAuth);
     setShowEditModal(true);
   };
 
   const handleEdit = async () => {
-    if (!editWebhook || !canSave) return;
+    if (editingRef.current || !editWebhook || !canSave) return;
+    editingRef.current = true;
+    const data: UpdateWebhookRequest = {
+      ...(editUrlChanged && { url: editWebhook.url }),
+      events: editWebhook.events,
+      active: editWebhook.active,
+      // Clear message-filters if the edit removed all message events (the filter UI is hidden then).
+      ...(!supportsFilters(editWebhook.events)
+        ? { filters: null }
+        : editFiltersChanged && { filters: editWebhook.filters ?? null }),
+      // Only an explicit action touches the stored credentials: '' removes the secret, and
+      // `headers` replaces the whole stored map ({} clears it).
+      ...(editAuth.removeSecret ? { secret: '' } : editAuth.secret ? { secret: editAuth.secret } : {}),
+      ...(editAuth.replaceHeaders && editHeaders.ok ? { headers: editHeaders.headers } : {}),
+    };
     try {
-      await updateMutation.mutateAsync({
-        sessionId: editWebhook.sessionId,
-        id: editWebhook.id,
-        data: {
-          url: editWebhook.url,
-          events: editWebhook.events,
-          active: editWebhook.active,
-          // Clear message-filters if the edit removed all message events (the filter UI is hidden then).
-          filters: supportsFilters(editWebhook.events) ? (editWebhook.filters ?? null) : null,
-          // Only an explicit action touches the stored credentials: '' removes the secret, and
-          // `headers` replaces the whole stored map ({} clears it).
-          ...(editAuth.removeSecret ? { secret: '' } : editAuth.secret ? { secret: editAuth.secret } : {}),
-          ...(editAuth.replaceHeaders && editHeaders.ok ? { headers: editHeaders.headers } : {}),
-        },
-      });
+      await updateMutation.mutateAsync({ sessionId: editWebhook.sessionId, id: editWebhook.id, data });
       setShowEditModal(false);
       setEditWebhook(null);
       setEditAuth(emptyEditAuth);
       toast.success(t('webhooks.toasts.updated'));
     } catch (err) {
+      const { status = 0 } = err as { status?: number };
+      if (status < 400 || status >= 500) setEditWebhook(prev => prev && { ...prev, unsure: data });
       toast.error(
         t('webhooks.toasts.updateFailed', {
           message: err instanceof Error ? err.message : t('common.unknownError'),
         }),
       );
+    } finally {
+      editingRef.current = false;
     }
   };
 
@@ -450,7 +479,8 @@ export function Webhooks() {
         title={t('webhooks.title')}
         subtitle={t('webhooks.subtitle')}
         actions={
-          canWrite && (
+          canWrite &&
+          canReadSessions && (
             <button className="btn-primary" onClick={() => setShowCreateModal(true)}>
               <Plus size={18} />
               {t('webhooks.addWebhook')}
@@ -473,14 +503,15 @@ export function Webhooks() {
       {showCreateModal && (
         <Modal
           open
-          onClose={() => !createMutation.isPending && setShowCreateModal(false)}
+          onClose={() => !creatingRef.current && !createMutation.isPending && setShowCreateModal(false)}
+          hideCloseButton={createMutation.isPending}
           title={t('webhooks.createTitle')}
           closeLabel={t('common.close')}
           footer={
             <>
               <button
                 className="btn-secondary"
-                onClick={() => setShowCreateModal(false)}
+                onClick={() => !creatingRef.current && !createMutation.isPending && setShowCreateModal(false)}
                 disabled={createMutation.isPending}
               >
                 {t('common.cancel')}
@@ -545,13 +576,14 @@ export function Webhooks() {
               filters={newWebhook.filters}
               onChange={filters => setNewWebhook(prev => ({ ...prev, filters }))}
               chats={chats}
+              setTextsLeft={setFilterTextsLeft}
             />
           )}
           {filtersInvalid(newWebhook.events, newWebhook.filters) && (
             <span className="hint error" role="status">
               {t(
                 'webhooks.filters.incomplete',
-                'Give every filter condition a value, and use at most 20 conditions, 100 values per condition and 1000 characters of text.',
+                'Give every filter condition a value, and use at most 20 conditions, 100 values per condition, 128 characters per ID and 1000 characters of text.',
               )}
             </span>
           )}
@@ -581,14 +613,15 @@ export function Webhooks() {
       {showEditModal && editWebhook && (
         <Modal
           open
-          onClose={() => !updateMutation.isPending && setShowEditModal(false)}
+          onClose={() => !editingRef.current && !updateMutation.isPending && setShowEditModal(false)}
+          hideCloseButton={updateMutation.isPending}
           title={t('webhooks.editTitle')}
           closeLabel={t('common.close')}
           footer={
             <>
               <button
                 className="btn-secondary"
-                onClick={() => setShowEditModal(false)}
+                onClick={() => !editingRef.current && !updateMutation.isPending && setShowEditModal(false)}
                 disabled={updateMutation.isPending}
               >
                 {t('common.cancel')}
@@ -639,13 +672,14 @@ export function Webhooks() {
               filters={editWebhook.filters}
               onChange={filters => setEditWebhook(prev => (prev ? { ...prev, filters } : prev))}
               chats={chats}
+              setTextsLeft={setFilterTextsLeft}
             />
           )}
-          {filtersInvalid(editWebhook.events, editWebhook.filters) && (
+          {editFiltersInvalid && (
             <span className="hint error" role="status">
               {t(
                 'webhooks.filters.incomplete',
-                'Give every filter condition a value, and use at most 20 conditions, 100 values per condition and 1000 characters of text.',
+                'Give every filter condition a value, and use at most 20 conditions, 100 values per condition, 128 characters per ID and 1000 characters of text.',
               )}
             </span>
           )}
@@ -716,7 +750,8 @@ export function Webhooks() {
       {showDeleteModal && deleteTarget && (
         <Modal
           open
-          onClose={() => !deleteMutation.isPending && setShowDeleteModal(false)}
+          onClose={() => !deletingRef.current && !deleteMutation.isPending && setShowDeleteModal(false)}
+          hideCloseButton={deleteMutation.isPending}
           title={t('webhooks.deleteTitle')}
           className="modal-sm"
           closeLabel={t('common.close')}
@@ -724,7 +759,7 @@ export function Webhooks() {
             <>
               <button
                 className="btn-secondary"
-                onClick={() => setShowDeleteModal(false)}
+                onClick={() => !deletingRef.current && !deleteMutation.isPending && setShowDeleteModal(false)}
                 disabled={deleteMutation.isPending}
               >
                 {t('common.cancel')}
@@ -741,7 +776,7 @@ export function Webhooks() {
               display: 'block',
               marginTop: '0.5rem',
               padding: '0.5rem',
-              background: 'var(--color-bg-secondary)',
+              background: 'var(--bg-light)',
               borderRadius: '4px',
               fontSize: '0.85rem',
               wordBreak: 'break-all',
@@ -770,7 +805,7 @@ export function Webhooks() {
               ) : (
                 <>
                   <h3>{t('webhooks.empty.loadErrorTitle')}</h3>
-                  <p>{webhooksError?.message}</p>
+                  <p>{webhooksError && wordReadError(webhooksError.message, t)}</p>
                 </>
               )}
             </div>

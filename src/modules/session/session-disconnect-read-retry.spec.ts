@@ -73,6 +73,7 @@ function fixture() {
       return engine;
     }),
     purgeSessionData: jest.fn().mockResolvedValue(undefined),
+    hasAuthCredentials: jest.fn().mockReturnValue(true),
   };
   const errors = new Map<string, string>();
   const state = {
@@ -99,7 +100,7 @@ function fixture() {
     factory as never,
     registry,
     { clear: jest.fn() } as never,
-    {} as never,
+    { drainInboundCommits: jest.fn().mockResolvedValue(true) } as never,
     state as never,
     restrictions as never,
     presence as never,
@@ -345,7 +346,7 @@ describe('a WhatsApp unlink whose session read fails while the episode timer is 
     expect(f.engines).toHaveLength(2);
   });
 
-  it('keeps the binding on the row and on the armed reconnect when this node no longer owns the session', async () => {
+  it('suppresses audit, phone clear, and binding change when this node no longer owns the session', async () => {
     const f = fixture();
     await f.lifecycle.start(ID);
     const first = f.callbacksOf(0);
@@ -357,14 +358,14 @@ describe('a WhatsApp unlink whose session read fails while the episode timer is 
     first.onDisconnected?.('LOGOUT');
     await f.settled();
 
-    // The audit row is not fenced, as on the path whose read answers; the phone clear is.
-    expect(f.unlinkAudits()).toHaveLength(1);
+    // Both the audit/announcements and the phone clear are fenced on ownership.
+    expect(f.unlinkAudits()).toHaveLength(0);
     expect(f.repository.update).not.toHaveBeenCalledWith(ID, { phone: null });
     expect(f.stored.phone).toBe(BOUND);
     expect(f.reconnectState()?.session?.phone).toBe(BOUND);
   });
 
-  it('is ignored when its engine was replaced before the read failed', async () => {
+  it('is recorded without arming anything when its engine was replaced before the read failed', async () => {
     const f = fixture();
     await f.lifecycle.start(ID);
     const first = f.callbacksOf(0);
@@ -379,12 +380,15 @@ describe('a WhatsApp unlink whose session read fails while the episode timer is 
     await f.runReconnect(2);
     f.callbacksOf(1).onDisconnected?.('NAVIGATION');
     await until(() => f.reconnectState()?.timer != null, 'the next reconnect to be armed');
+    const armed = f.reconnectState()?.timer;
 
     fail(new Error('SQLITE_BUSY: database is locked'));
     await f.settled();
-    expect(f.unlinkAudits()).toHaveLength(0);
-    expect(f.stored.phone).toBe(BOUND);
-    expect(f.reconnectState()?.session?.phone).toBe(BOUND);
+    // The unlink needs neither its row nor its engine: the next reconnect links whichever number scans.
+    expect(f.unlinkAudits()).toHaveLength(1);
+    expect(f.stored.phone).toBeNull();
+    expect(f.reconnectState()?.session?.phone).toBeNull();
+    expect(f.reconnectState()?.timer).toBe(armed);
   });
 
   it('leaves the binding alone for a drop whose read was retried', async () => {
@@ -449,7 +453,7 @@ describe('a WhatsApp unlink whose session read fails while the episode timer is 
     expect(f.stored.phone).toBe(BOUND);
   });
 
-  it('arms nothing for a read that fails after the session was stopped', async () => {
+  it('arms nothing and records the unlink for a read that fails after the session was stopped', async () => {
     const f = fixture();
     await f.lifecycle.start(ID);
     const first = f.callbacksOf(0);
@@ -462,8 +466,8 @@ describe('a WhatsApp unlink whose session read fails while the episode timer is 
     await f.settled();
 
     expect(f.reconnectState()).toBeUndefined();
-    expect(f.unlinkAudits()).toHaveLength(0);
-    expect(f.stored.phone).toBe(BOUND);
+    expect(f.unlinkAudits()).toHaveLength(1);
+    expect(f.stored.phone).toBeNull();
   });
 });
 
@@ -606,19 +610,19 @@ describe('a disconnect whose session read fails while a running reconnect tears 
     expect(f.engines).toHaveLength(2);
   });
 
-  it('keeps the binding when this node no longer owns the session', async () => {
+  it('suppresses audit, phone clear, and replacement launch when this node no longer owns the session', async () => {
     const f = fixture();
     const teardown = await tearDownSlowly(f);
     f.disown();
     await dropWithFailedRead(f, 0, 'LOGOUT');
     teardown.resolve();
-    await until(() => f.unlinkAudits().length > 0, 'the unlink to be recorded');
-    await until(() => !f.reconnectState()?.initInFlight, 'the reconnect to settle');
+    await until(() => f.reconnectState() === undefined, 'the disowned reconnect to abort and cancel');
 
-    // The audit row is not fenced, as on the path whose read answers; the phone clear is.
-    expect(f.unlinkAudits()).toHaveLength(1);
+    // Ownership loss fences audit, phone clear, and replacement engine launch.
+    expect(f.unlinkAudits()).toHaveLength(0);
     expect(f.repository.update).not.toHaveBeenCalledWith(ID, { phone: null });
     expect(f.stored.phone).toBe(BOUND);
+    expect(f.engines).toHaveLength(1);
   });
 });
 

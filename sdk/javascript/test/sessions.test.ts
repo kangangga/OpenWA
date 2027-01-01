@@ -41,6 +41,29 @@ describe('SessionsResource — exact paths', () => {
     expect(t.lastCall!.url).toBe('http://x/api/sessions?name=my-bot&limit=5');
   });
 
+  it('start forwards optional relink query parameter when provided', async () => {
+    const t = new MockTransport().on('POST', /\/sessions\/s1\/start/, {
+      body: { id: 's1', name: 'n', status: 'initializing' },
+    });
+    const c = client(t);
+    await c.sessions.start('s1');
+    expect(t.lastCall!.url).toBe('http://x/api/sessions/s1/start');
+    await c.sessions.start('s1', { relink: true });
+    expect(t.lastCall!.url).toBe('http://x/api/sessions/s1/start?relink=true');
+    await c.sessions.start('s1', { relink: false });
+    expect(t.lastCall!.url).toBe('http://x/api/sessions/s1/start?relink=false');
+  });
+
+  // 0 turns the limit off and null follows the server again, so neither may be lost on the way out or back.
+  describe.each(['minGapMs', 'maxPerHour'] as const)('updateConfig sends %s', key => {
+    it.each([3000, 0, null])('%s and reads it back', async value => {
+      const t = new MockTransport().on('PATCH', /\/sessions\/s1\/config$/, { body: { [key]: value } });
+      const config = await client(t).sessions.updateConfig('s1', { [key]: value });
+      expect(t.lastCall!.body).toEqual({ [key]: value });
+      expect(config[key]).toBe(value);
+    });
+  });
+
   it('getQrCode / requestPairingCode / stats', async () => {
     const t = new MockTransport()
       .on('GET', /\/qr$/, { body: { qrCode: 'data:image/png;base64,xxx', status: 'qr_ready' } })

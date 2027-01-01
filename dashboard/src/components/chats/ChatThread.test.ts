@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createElement, createRef, type ComponentProps } from 'react';
 import type { Chat } from '../../services/api.ts';
-import type { ChatMessageView } from '../../utils/chatMessages.ts';
+import type { ChatMessageView, MessageMedia } from '../../utils/chatMessages.ts';
 
 type RTL = typeof import('@testing-library/react');
 
@@ -16,6 +16,7 @@ let rtl: RTL;
 let focusVisibleOverride: boolean | null = null;
 let matchesOriginal: typeof Element.prototype.matches;
 let ChatThread: typeof import('./ChatThread.tsx').default;
+let useMediaFetches: typeof import('../../hooks/useChatMessageActions.ts').useMediaFetches;
 let RoleProvider: typeof import('../RoleProvider.tsx').RoleProvider;
 
 before(async () => {
@@ -26,6 +27,7 @@ before(async () => {
   rtl = await import('@testing-library/react');
   ({ RoleProvider } = await import('../RoleProvider.tsx'));
   ({ default: ChatThread } = await import('./ChatThread.tsx'));
+  ({ useMediaFetches } = await import('../../hooks/useChatMessageActions.ts'));
   // jsdom answers :focus-visible from the last key or pointer event that any test fired before, so the same
   // call matched in one run and not in the next. Here it holds for the element that has focus, as for the
   // focus a key press brings, and not for a focus event on an element that is not the focused one, as for
@@ -75,6 +77,12 @@ const PROMPT: ChatMessageView = {
   metadata: { buttons: [{ id: 'y', text: 'Yes' }] },
 };
 
+/** The thread, and what the page keeps for it: what the presses on its files came to. */
+function ThreadOnPage(props: ComponentProps<typeof ChatThread>) {
+  const { mediaFetchOf, noteMediaFetch } = useMediaFetches('s1', props.activeChat.id);
+  return createElement(ChatThread, { mediaFetchOf, onMediaFetch: noteMediaFetch, ...props });
+}
+
 function renderThread(
   role: string,
   messages: ChatMessageView[] = [PROMPT],
@@ -96,7 +104,7 @@ function renderThread(
     createElement(
       RoleProvider,
       null,
-      createElement(ChatThread, {
+      createElement(ThreadOnPage, {
         sessionId: 's1',
         activeChat,
         messages: list,
@@ -192,25 +200,228 @@ test('an @mention of a participant who posted in the thread shows their first na
   assert.equal(container.querySelector('.quote-body bdi')?.textContent, '@Bob');
 });
 
-test('a document sent by URL opens in a new tab instead of navigating the dashboard away', () => {
-  // Browsers ignore `download` on a cross-origin link, so a plain click would unload the dashboard.
-  const doc = (id: string, data: string): ChatMessageView => ({
+test('a quote of a message without a text says so, where its box would be empty', () => {
+  const reply = { ...PROMPT, body: 'nice', metadata: { quotedMessage: { id: 'wamid.photo', body: '' } } };
+  const { container } = renderThread('viewer', [reply]);
+  assert.equal(container.querySelector('.quote-body')?.textContent, '[Message]');
+});
+
+test('remote documents open in a new tab while inline documents download via an inert Blob URL button', () => {
+  // Browsers ignore `download` on a cross-origin link, so remote documents open in a new tab;
+  // inline documents avoid exposing clickable `data:` links by downloading an inert octet-stream Blob
+  // and deferring URL revocation so async download pipelines (Safari/Firefox) can open the Blob stream.
+  const doc = (id: string, data: string, mimetype = 'application/pdf', filename = `${id}.pdf`): ChatMessageView => ({
     ...PROMPT,
     id,
     waMessageId: `wamid.${id}`,
     body: '',
     type: 'document',
-    metadata: { media: { mimetype: 'application/pdf', filename: `${id}.pdf`, data } },
+    metadata: { media: { mimetype, filename, data } },
+  });
+  const createdBlobs: Blob[] = [];
+  const revokedUrls: string[] = [];
+  const downloads: Array<{ href: string | null; download: string | null }> = [];
+  const createOriginal = URL.createObjectURL;
+  const revokeOriginal = URL.revokeObjectURL;
+  const clickOriginal = HTMLAnchorElement.prototype.click;
+  URL.createObjectURL = (obj: Blob | MediaSource) => {
+    createdBlobs.push(obj as Blob);
+    return `blob:inline-${createdBlobs.length}`;
+  };
+  URL.revokeObjectURL = (url: string) => {
+    revokedUrls.push(url);
+  };
+  HTMLAnchorElement.prototype.click = function (this: HTMLAnchorElement) {
+    downloads.push({ href: this.getAttribute('href'), download: this.getAttribute('download') });
+  };
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const { container } = renderThread('operator', [
+      doc('remote', 'https://files.example.com/remote.pdf'),
+      doc('inline', 'JVBERi0='),
+      doc('html', 'data:text/html;base64,PGh0bWw+', 'text/html', 'report.html'),
+    ]);
+    const remoteLinks = Array.from(container.querySelectorAll<HTMLAnchorElement>('a.chat-document-media'));
+    assert.equal(remoteLinks.length, 1);
+    assert.equal(remoteLinks[0].getAttribute('href'), 'https://files.example.com/remote.pdf');
+    assert.equal(remoteLinks[0].getAttribute('target'), '_blank');
+    assert.equal(remoteLinks[0].getAttribute('rel'), 'noopener noreferrer');
+
+    const inlineButtons = Array.from(
+      container.querySelectorAll<HTMLButtonElement>('button.chat-document-media.chat-document-card'),
+    );
+    assert.equal(inlineButtons.length, 2);
+    assert.equal(inlineButtons[0].getAttribute('type'), 'button');
+    assert.equal(inlineButtons[1].getAttribute('type'), 'button');
+
+    rtl.fireEvent.click(inlineButtons[0]);
+    rtl.fireEvent.click(inlineButtons[1]);
+
+    assert.equal(createdBlobs.length, 2);
+    assert.equal(createdBlobs[0].type, 'application/octet-stream');
+    assert.equal(createdBlobs[1].type, 'application/octet-stream');
+    assert.deepEqual(downloads, [
+      { href: 'blob:inline-1', download: 'inline.pdf' },
+      { href: 'blob:inline-2', download: 'report.html' },
+    ]);
+    // Must not revoke synchronously before the browser starts reading the Blob URL.
+    assert.deepEqual(revokedUrls, []);
+
+    mock.timers.tick(1000);
+    assert.deepEqual(revokedUrls, ['blob:inline-1', 'blob:inline-2']);
+  } finally {
+    mock.timers.reset();
+    URL.createObjectURL = createOriginal;
+    URL.revokeObjectURL = revokeOriginal;
+    HTMLAnchorElement.prototype.click = clickOriginal;
+  }
+});
+
+test('inline document download revokes immediately if link click throws before handoff', () => {
+  const revokedUrls: string[] = [];
+  const createOriginal = URL.createObjectURL;
+  const revokeOriginal = URL.revokeObjectURL;
+  const clickOriginal = HTMLAnchorElement.prototype.click;
+  URL.createObjectURL = () => 'blob:failed-click';
+  URL.revokeObjectURL = (url: string) => {
+    revokedUrls.push(url);
+  };
+  HTMLAnchorElement.prototype.click = () => {
+    throw new Error('click blocked');
+  };
+  try {
+    const { container } = renderThread('operator', [
+      {
+        ...PROMPT,
+        id: 'inline-err',
+        waMessageId: 'wamid.inline-err',
+        body: '',
+        type: 'document',
+        metadata: { media: { mimetype: 'application/pdf', filename: 'doc.pdf', data: 'JVBERi0=' } },
+      },
+    ]);
+    const button = container.querySelector<HTMLButtonElement>('button.chat-document-media.chat-document-card');
+    assert.ok(button);
+    // React captures click errors or rethrows via window; ensure revoke ran either way.
+    try {
+      rtl.fireEvent.click(button);
+    } catch {
+      // Expected from throwing stub.
+    }
+    assert.deepEqual(revokedUrls, ['blob:failed-click']);
+  } finally {
+    URL.createObjectURL = createOriginal;
+    URL.revokeObjectURL = revokeOriginal;
+    HTMLAnchorElement.prototype.click = clickOriginal;
+  }
+});
+
+test('a document shows as a card with its name and size, whether the page holds it or has to fetch it', () => {
+  const media = (id: string, type: ChatMessageView['type'], info: Record<string, unknown>): ChatMessageView => ({
+    ...PROMPT,
+    id,
+    waMessageId: `wamid.${id}`,
+    body: '',
+    type,
+    metadata: { media: { mimetype: 'application/pdf', filename: `${id}.pdf`, ...info } },
   });
   const { container } = renderThread('operator', [
-    doc('remote', 'https://files.example.com/remote.pdf'),
-    doc('inline', 'JVBERi0='),
+    media('held', 'document', { data: 'JVBERi0=' }),
+    media('left-out', 'document', { omitted: true, sizeBytes: 2 * 1024 * 1024 }),
+    media('sheet', 'document', {
+      omitted: true,
+      sizeBytes: 3072,
+      mimetype: 'application/vnd.ms-excel',
+      filename: 'sheet.xls',
+    }),
+    media('photo', 'image', { omitted: true, sizeBytes: 3072, mimetype: 'image/jpeg', filename: 'photo.jpg' }),
   ]);
-  const [remote, inline] = Array.from(container.querySelectorAll<HTMLAnchorElement>('a.chat-document-media'));
-  assert.equal(remote.getAttribute('target'), '_blank');
-  assert.equal(remote.getAttribute('rel'), 'noopener noreferrer');
-  assert.equal(inline.getAttribute('target'), null);
-  assert.equal(inline.getAttribute('download'), 'inline.pdf');
+  const card = (id: string) => container.querySelector(`[data-wa-message-id="wamid.${id}"] .chat-document-card`);
+  const text = (id: string, part: string) => card(id)?.querySelector(`.chat-document-${part}`)?.textContent;
+
+  // Held by the page: the card is an inert download button. No size is known for it, so only the kind is named.
+  assert.equal(card('held')?.tagName, 'BUTTON');
+  assert.equal(card('held')?.getAttribute('href'), null);
+  assert.equal(text('held', 'title'), 'held.pdf');
+  assert.equal(text('held', 'meta'), 'PDF');
+
+  // Left out of the list: the card is the button that fetches it, and carries the size the marker gave.
+  assert.equal(card('left-out')?.tagName, 'BUTTON');
+  assert.equal(text('left-out', 'title'), 'left-out.pdf');
+  assert.equal(text('left-out', 'meta'), '2 MB \u2022 PDF');
+
+  // Not a PDF: no PDF mark, the size alone.
+  assert.equal(text('sheet', 'title'), 'sheet.xls');
+  assert.equal(text('sheet', 'meta'), '3 KB');
+  assert.equal(card('sheet')?.querySelector('.chat-document-pdf-tag'), null);
+
+  // Media that is not a document keeps its plain label.
+  const photo = container.querySelector('[data-wa-message-id="wamid.photo"] button.message-media-omitted');
+  assert.ok(photo);
+  assert.equal(photo.classList.contains('chat-document-card'), false);
+  assert.equal(photo.querySelector('.chat-document-title'), null);
+});
+
+test('a video or voice note whose row holds its file can be saved, whether the browser plays it or not', () => {
+  const cases: Array<[ChatMessageView['type'], MessageMedia, string, string | null]> = [
+    ['video', { mimetype: 'video/mp4', data: 'AAAA' }, 'video-db-1', null],
+    ['video', { mimetype: 'video/mp4', data: 'AAAA', filename: 'holiday.mp4' }, 'holiday.mp4', null],
+    ['voice', { mimetype: 'audio/ogg', data: 'AAAA' }, 'audio-db-1', null],
+    ['audio', { mimetype: 'audio/mpeg', data: 'AAAA', filename: 'song.mp3' }, 'song.mp3', null],
+    // Sent by its address: a browser ignores the name there, and would leave the dashboard for the file.
+    ['video', { mimetype: 'video/mp4', data: 'https://files.example/clip' }, 'video-db-1', '_blank'],
+    ['audio', { mimetype: 'audio/mpeg', data: 'https://files.example/song' }, 'audio-db-1', '_blank'],
+    // Under the id of whatsapp-web.js, whose dot a browser takes for the start of a file ending: it then adds none.
+    ['video', { mimetype: 'video/mp4', data: 'AAAA' }, 'video-false_15551234567@c_us_3EB0', null],
+  ];
+  for (const [type, media, name, target] of cases) {
+    const id = name.includes('@') ? 'false_15551234567@c.us_3EB0' : PROMPT.id;
+    const { container } = renderThread('operator', [{ ...PROMPT, id, type, body: '', metadata: { media } }]);
+    const link = rtl.screen.getByRole('link', { name: 'Download' });
+    assert.equal(link.getAttribute('href'), container.querySelector('video, audio')?.getAttribute('src'));
+    assert.equal(link.getAttribute('download'), name);
+    assert.equal(link.getAttribute('target'), target);
+    assert.equal(link.getAttribute('rel'), target && 'noopener noreferrer');
+    rtl.cleanup();
+  }
+});
+
+// WebKit saves nothing from a data link of 64 MB, and a row can hold a file of that size.
+test('the data of a row is saved as a file of its type, and a file elsewhere as its link', async () => {
+  const files: Blob[] = [];
+  const originals = { create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+  URL.createObjectURL = (blob: Blob) => `blob:file-${files.push(blob)}`;
+  URL.revokeObjectURL = () => {};
+  // Where the browser goes once the page has had the click.
+  const followed: Array<string | null> = [];
+  const follow = (event: Event) => {
+    followed.push((event.target as Element).closest('a')?.getAttribute('href') ?? null);
+    event.preventDefault();
+  };
+  document.addEventListener('click', follow);
+  try {
+    for (const data of ['AAAA', 'data:audio/ogg;codecs=opus;base64,AAAA', 'https://files.example/note']) {
+      renderThread('operator', [
+        { ...PROMPT, type: 'voice', body: '', metadata: { media: { mimetype: 'audio/ogg', data } } },
+      ]);
+      const link = rtl.screen.getByRole('link', { name: 'Download' });
+      const before = link.getAttribute('href');
+      rtl.fireEvent.click(link);
+      await rtl.waitFor(() => assert.equal(link.getAttribute('href'), before, 'the link does not keep a file let go'));
+      rtl.cleanup();
+    }
+    assert.deepEqual(followed, ['blob:file-1', 'blob:file-2', 'https://files.example/note']);
+    assert.deepEqual(
+      files.map(blob => [blob.type, blob.size]),
+      [
+        ['audio/ogg', 3],
+        ['audio/ogg', 3],
+      ],
+    );
+  } finally {
+    document.removeEventListener('click', follow);
+    Object.assign(URL, { createObjectURL: originals.create, revokeObjectURL: originals.revoke });
+  }
 });
 
 test('archive-only media previews inline from the media route; a plain omitted marker and a document keep the button', async () => {
@@ -396,7 +607,7 @@ test('a media download answered after sign-out saves no file', async () => {
     type: 'document',
     metadata: { media: { mimetype: 'application/pdf', filename: 'report.pdf', omitted: true, sizeBytes: 10 } },
   };
-  window.sessionStorage.setItem('openwa_api_key', 'key-a');
+  window.sessionStorage.setItem('openwa_api_key_id', 'key-a');
   const fetchOriginal = globalThis.fetch;
   const createOriginal = URL.createObjectURL;
   const revokeOriginal = URL.revokeObjectURL;
@@ -418,7 +629,7 @@ test('a media download answered after sign-out saves no file', async () => {
     assert.ok(button, 'the over-budget document did not render its download button');
     rtl.fireEvent.click(button);
     await rtl.waitFor(() => assert.ok(answer, 'the download did not start'));
-    window.sessionStorage.removeItem('openwa_api_key');
+    window.sessionStorage.removeItem('openwa_api_key_id');
     answer(new Response(new Blob(['x']), { status: 200 }));
     await new Promise(resolve => setTimeout(resolve, 50));
     assert.deepEqual(saved, [], 'the media file was saved after the sign-out');
@@ -427,7 +638,7 @@ test('a media download answered after sign-out saves no file', async () => {
     URL.createObjectURL = createOriginal;
     URL.revokeObjectURL = revokeOriginal;
     document.createElement = createElementOriginal;
-    window.sessionStorage.removeItem('openwa_api_key');
+    window.sessionStorage.removeItem('openwa_api_key_id');
   }
 });
 
@@ -459,6 +670,107 @@ test('a poll whose body is empty shows the question from its metadata', () => {
   const poll = { name: 'Where shall we meet?', options: ['Park', 'Beach'], allowMultipleAnswers: false };
   const { container } = renderThread('viewer', [{ ...PROMPT, type: 'poll', body: '', metadata: { poll } }]);
   assert.ok(container.textContent?.includes('Where shall we meet?'));
+});
+
+test('a location shows its map, or the text somebody sent with it, and one the gateway sent its label alone', () => {
+  const place = (id: string, body: string, direction: ChatMessageView['direction'] = 'incoming'): ChatMessageView => ({
+    ...PROMPT,
+    id,
+    waMessageId: id,
+    type: 'location',
+    body,
+    direction,
+    metadata: undefined,
+  });
+  const picture = '/9j/4AAQSkZJRgABAQAA==';
+  const text =
+    'Your parcel is on its way to this address, please keep your phone within reach until the courier has called you.';
+  const { container } = renderThread('viewer', [
+    place('map', picture),
+    place('shop', text),
+    place('pin', '📍 We are here'),
+    place('sent', '📍 Head office', 'outgoing'),
+    place('typed', text, 'outgoing'),
+  ]);
+  const [map, shop, pin, sent, typed] = Array.from(container.querySelectorAll('.message-bubble'));
+  const pictureOf = (bubble: Element) => bubble.querySelector('.chat-location-media')?.getAttribute('src');
+  const textOf = (bubble: Element) => bubble.querySelector('.message-text')?.textContent;
+  assert.deepEqual([pictureOf(map), textOf(map)], [`data:image/jpeg;base64,${picture}`, undefined]);
+  assert.deepEqual([pictureOf(shop), textOf(shop)], [undefined, text]);
+  assert.deepEqual([pictureOf(pin), textOf(pin)], [undefined, '📍 We are here']);
+  assert.deepEqual([pictureOf(sent), textOf(sent)], [undefined, undefined]);
+  assert.deepEqual([pictureOf(typed), textOf(typed)], [undefined, text]);
+});
+
+test('a message with neither a text nor a file to show says what it was, and no picture is printed as a text', () => {
+  const row = (id: string, over: Partial<ChatMessageView>): ChatMessageView => ({
+    ...PROMPT,
+    id,
+    waMessageId: id,
+    body: '',
+    metadata: undefined,
+    ...over,
+  });
+  const picture = '/9j/4AAQSkZJRgABAQAA==';
+  const { container } = renderThread('viewer', [
+    row('prompt', { type: 'unknown', body: picture }),
+    row('photo', { type: 'image', body: picture }),
+    row('no-file', { type: 'video' }),
+    row('order', { type: 'order' }),
+    row('left-out', { type: 'image', metadata: { media: { mimetype: '', omitted: true } } }),
+    row('no-bytes', { type: 'image', metadata: { media: { mimetype: 'image/jpeg' } } }),
+    row('named', { type: 'document', body: 'a.pdf', metadata: { media: { mimetype: '', filename: 'a.pdf' } } }),
+    row('on-card', {
+      type: 'document',
+      body: 'b.pdf',
+      metadata: { media: { mimetype: 'application/pdf', filename: 'b.pdf', data: 'JVBERi0=' } },
+    }),
+    row('empty', { type: 'text' }),
+    row('poll', { type: 'poll' }),
+    row('reply', { type: 'unknown', metadata: { quotedMessage: { id: 'q', body: 'Hi' } } }),
+    row('choices', { type: 'text', metadata: { buttons: [{ id: 'yes', text: 'Yes' }] } }),
+    row('own-choices', { type: 'text', direction: 'outgoing', metadata: { buttons: [{ id: 'yes', text: 'Yes' }] } }),
+    row('nothing', { type: 'unknown' }),
+    row('typed', { type: 'text', body: picture }),
+  ]);
+  const shown = Array.from(container.querySelectorAll<HTMLElement>('[data-wa-message-id]')).map(bubble => [
+    bubble.dataset.waMessageId,
+    bubble.querySelector('.message-text')?.textContent,
+  ]);
+  assert.deepEqual(shown, [
+    ['prompt', '[Message]'],
+    ['photo', '[Image]'],
+    ['no-file', '[Video]'],
+    ['order', '[Order]'],
+    ['left-out', undefined],
+    ['no-bytes', '[Image]'],
+    ['named', 'a.pdf'],
+    ['on-card', undefined],
+    ['empty', '[Text]'],
+    ['poll', '[Poll]'],
+    ['reply', '[Message]'],
+    ['choices', undefined],
+    ['own-choices', '[Text]'],
+    ['typed', picture],
+  ]);
+});
+
+test('a text or a product that came with a file shows both, and a picture as one', () => {
+  const files = [
+    [{ mimetype: 'image/jpeg', data: '/9j/4AAQ' }, 'img.chat-image-media'],
+    [{ mimetype: 'video/mp4', data: 'AAAA' }, 'video.chat-video-media'],
+    [{ mimetype: 'application/pdf', data: 'JVBERi0=' }, '.chat-document-card'],
+    [{ mimetype: 'application/pdf', omitted: true }, '.message-media-omitted.chat-document-card'],
+    [{ mimetype: 'image/jpeg', omitted: true }, '.message-media-omitted:not(.chat-document-card)'],
+  ] as const;
+  for (const type of ['text', 'product'] as const) {
+    for (const [media, drawn] of files) {
+      const { container } = renderThread('viewer', [{ ...PROMPT, type, metadata: { media } }]);
+      assert.ok(container.querySelector(`.message-bubble.media-type ${drawn}`), `${type}, ${JSON.stringify(media)}`);
+      assert.equal(container.querySelector('.message-text')?.textContent, 'Confirm?');
+      rtl.cleanup();
+    }
+  }
 });
 
 test('an archived sticker previews as an image and an archived voice note as audio', async () => {
@@ -796,6 +1108,23 @@ test('focus goes to the same message when its bubble is remounted under another 
   rerenderWith([a, b, c].map(m => ({ ...m, id: `row-${m.waMessageId}` })));
 
   assert.equal(focusedMessage(), 'wamid.2');
+});
+
+// WhatsApp Web lists a message under the lid of its chat, and the row an older page brings has the number.
+test('focus goes to the same message when its bubble takes the id the message was stored under', () => {
+  const [a, b, c]: ChatMessageView[] = ['1', '2', '3'].map(n => ({
+    ...PROMPT,
+    id: `false_201@lid_${n}`,
+    waMessageId: `false_201@lid_${n}`,
+    metadata: undefined,
+  }));
+  const { container, rerenderWith } = renderThread('operator', [a, b, c]);
+  bubblesOf(container)[1].focus();
+  assert.equal(focusedMessage(), 'false_201@lid_2');
+
+  rerenderWith([a, b, c].map((m, at) => ({ ...m, id: `row-${at}`, waMessageId: `false_628@c.us_${at + 1}` })));
+
+  assert.equal(focusedMessage(), 'false_628@c.us_2');
 });
 
 // Firefox and WebKit leave the focused element active for a frame after it stopped being focusable, so
@@ -1387,6 +1716,46 @@ test('a pointer press marks pointer use, a key press clears it, and focus reveal
   }
 });
 
+// A touch screen has no hover, so a tap opens the menu, and its click goes to what lies under the finger by then.
+test('the tap that opens the actions of a message presses none of them, and the next one does', () => {
+  const clock = holdClock();
+  const pressed: string[] = [];
+  const { container } = renderThread('operator', [{ ...PROMPT, direction: 'outgoing' }], CHAT, {
+    onReply: () => pressed.push('reply'),
+    onReact: () => pressed.push('react'),
+    onDelete: () => pressed.push('delete'),
+  });
+  const ticks = container.querySelector('.message-status-icon');
+  assert.ok(ticks);
+  const tap = (down: Element, under = down) => {
+    rtl.fireEvent.pointerDown(down);
+    // Held for longer than the window, and released.
+    clock.advance(5_000);
+    rtl.fireEvent.pointerUp(down);
+    rtl.fireEvent.click(under, { detail: 1 });
+    return pressed.splice(0);
+  };
+  for (const [selector, action] of [
+    ['.action-btn', 'reply'],
+    ['.reaction-quick-popover button', 'react'],
+    ['.delete-btn', 'delete'],
+  ]) {
+    const button = container.querySelector<HTMLElement>(selector);
+    assert.ok(button);
+    assert.deepEqual(tap(ticks, button), [], `the tap that opened the menu took ${action}`);
+    assert.deepEqual(tap(button), [action]);
+    // The click of the keyboard and of a screen reader, after a pointer was used elsewhere.
+    rtl.fireEvent.pointerDown(ticks);
+    button.click();
+    assert.deepEqual(pressed.splice(0), [action], `${action} takes no key`);
+    // Firefox gives a screen reader's press the events of a mouse, but not those of a pointer.
+    clock.advance(5_000);
+    rtl.fireEvent.mouseDown(button);
+    rtl.fireEvent.click(button, { detail: 1 });
+    assert.deepEqual(pressed.splice(0), [action], `${action} takes no press of a screen reader`);
+  }
+});
+
 // The button is a child of the scroller. Absolutely positioned there it moves with the content, which put it
 // at the bottom of the first screen of the thread and off screen whenever it was shown. Sticky, as the last
 // child, it holds to the bottom of the visible pane. jsdom has no layout, so the declarations are pinned:
@@ -1544,6 +1913,41 @@ test('the older-page indicator stacks over the bubbles and not over their action
   assert.ok(indicator <= menu, `the indicator is not above the actions menu: ${indicator} against ${menu}`);
 });
 
+// The menu opens over the top corner of its bubble. What a click fetches, downloads or plays is there, and a message
+// whose file is not here is no wider than the menu, which then took every press: those get it in the bottom corner.
+test('the actions menu opens clear of the media button, the document card and the player of its message', () => {
+  const rule = /\}\s*([^{}]*\.message-actions-menu)\s*\{\s*top:\s*auto;\s*bottom:\s*0;\s*\}/.exec(chatsCss);
+  assert.ok(rule, 'no rule opens the menu in the bottom corner');
+  const omitted = { mimetype: '', omitted: true };
+  const fetchOriginal = globalThis.fetch;
+  globalThis.fetch = () => new Promise(() => {});
+  const cases: Array<[ChatMessageView['type'], MessageMedia | undefined, boolean, number?]> = [
+    ['image', omitted, true],
+    // A press has brought it, and the pointer rests where the button was.
+    ['image', omitted, true, 1],
+    ['document', omitted, true],
+    ['document', { mimetype: 'application/pdf', data: 'eA==' }, true],
+    ['voice', { mimetype: 'audio/ogg', data: 'eA==' }, true],
+    ['image', { mimetype: 'image/jpeg', data: 'eA==' }, false],
+    ['text', undefined, false],
+  ];
+  try {
+    for (const [type, media, below, found = 0] of cases) {
+      const message = { ...PROMPT, type, metadata: { media } };
+      const { container } = renderThread('operator', [message], CHAT, { mediaFetchOf: () => ({ found }) });
+      assert.ok(container.querySelector('.message-actions-menu'));
+      assert.equal(
+        container.querySelector(rule[1].replaceAll('.chats-page ', '')) !== null,
+        below,
+        `${type}, ${found ? 'brought by a press' : media?.omitted ? 'left out' : 'held'}`,
+      );
+      rtl.cleanup();
+    }
+  } finally {
+    globalThis.fetch = fetchOriginal;
+  }
+});
+
 // The text of the indicator clips, for its ellipsis and for the limit on the failure's lines, and a line box is
 // shorter than the glyphs of some scripts: the tails of g and p, Telugu conjuncts below the base, Arabic marks.
 // The padding is the room the clip leaves them and the negative margin takes it back, so the box lays out as
@@ -1583,7 +1987,7 @@ test('the failure indicator shows its retry instruction alone in a thread too na
   const hint = declarationsOf(chatsCss, '.chats-page .messages-loading-older.failed > .older-failure-hint');
   assert.equal(hint.display, 'none', 'the retry instruction alone is hidden while the sentence is shown');
 
-  const blocks = containerBlocks(chatsCss);
+  const blocks = containerBlocks(chatsCss).filter(block => block.body.includes('.messages-loading-older'));
   assert.equal(blocks.length, 2, 'the indicator changes at two widths: the failure text, and the loading label');
   const narrow = blocks.find(block => block.body.includes('.older-failure-hint'));
   assert.ok(narrow, 'the failure text has a width at which it changes');
@@ -1718,6 +2122,39 @@ function threadWithOlderPageOut(start: number, props: Partial<ComponentProps<typ
   const fail = () => rendered.rerenderProps({ loadingOlderMessages: false, messagesError: true });
   return { ...rendered, requests, scroller, fail };
 }
+
+// A failed refresh of a thread that has pages is retried by pressing the strip, since scrolling up asks for an older page.
+test('the strip of a failed refresh is a button that retries it, and is disabled while the retry runs', () => {
+  let presses = 0;
+  const { container, rerenderProps } = renderThread('operator', [PROMPT], CHAT, {
+    messagesError: true,
+    refreshFailed: true,
+    refreshing: false,
+    onLoadOlderMessages: () => {
+      presses += 1;
+    },
+  });
+  const strip = () => container.querySelector<HTMLButtonElement>('button.messages-loading-older.failed.retry');
+  assert.ok(strip(), 'a failed refresh shows a strip that can be pressed');
+  assert.match(strip()?.textContent ?? '', /refresh the messages/i);
+  assert.ok(!/scroll up/i.test(strip()?.textContent ?? ''), 'a refresh is not retried by scrolling');
+  assert.equal(strip()?.disabled, false);
+
+  rtl.fireEvent.click(strip() as HTMLButtonElement);
+  assert.equal(presses, 1);
+
+  rerenderProps({ refreshing: true });
+  assert.equal(strip()?.disabled, true);
+  assert.equal(strip()?.getAttribute('aria-busy'), 'true');
+  rtl.fireEvent.click(strip() as HTMLButtonElement);
+  assert.equal(presses, 1, 'a retry that is running is not asked for again');
+});
+
+test('the strip of a failed older page is not a button, and a loading older page shows its spinner', () => {
+  const failed = renderThread('operator', [PROMPT], CHAT, { messagesError: true, refreshFailed: false });
+  assert.ok(failed.container.querySelector('.messages-loading-older.failed'));
+  assert.equal(failed.container.querySelector('button.messages-loading-older') === null, true);
+});
 
 test('a failure that lands with the reader at the top moves the thread one pixel, and asks for no page', () => {
   const { requests, scroller, fail } = threadWithOlderPageOut(0);
@@ -1882,6 +2319,31 @@ test('the reaction popover opens below its icon when it would lie above the thre
   assert.match(css, /\.reaction-quick-popover\[data-below\] \{[^}]*top:\s*100%;/);
 });
 
+// It opened the moment a pointer crossed the icon, over the button that pointer was on its way to, and the click sent a
+// reaction. Hidden it takes no click, but a focused emoji would lose the focus. A press opens it at once and holds it
+// open: Safari gives a pressed button no focus, and the row it hid in the middle of a press took no click.
+test('the reaction popover waits for a pointer that stays on its icon, and not for the keyboard or a press', () => {
+  const css = readFileSync(new URL('../../pages/Chats.css', import.meta.url), 'utf8');
+  const [, selector, wait] = /\n([^\n{}]+) \{\s*(animation:\s*reactionPopoverReveal[^}]*)\}/.exec(css) ?? [];
+  assert.match(wait ?? '', /reactionPopoverReveal 1ms 250ms backwards;/);
+  assert.match(css, /@keyframes reactionPopoverReveal \{\s*from \{\s*visibility:\s*hidden;\s*\}\s*\}/);
+
+  // jsdom has no pointer to hover with, so the rest of the selector is asked of the popover.
+  const { container } = renderThread('operator');
+  const popover = container.querySelector<HTMLElement>('.reaction-quick-popover');
+  const wrapper = popover?.parentElement;
+  assert.ok(popover && wrapper);
+  assert.match(selector, /:hover/);
+  const waits = () => popover.matches(selector.replace('.chats-page ', '').replace(':hover', ''));
+  assert.equal(waits(), true);
+  rtl.fireEvent.mouseDown(wrapper.querySelector('.reaction-btn') as Element);
+  assert.equal(waits(), false, 'a pressed icon still waits');
+  rtl.fireEvent.mouseLeave(wrapper);
+  assert.equal(waits(), true, 'the next pointer that passes the icon opens it');
+  wrapper.querySelector<HTMLElement>('.reaction-btn')?.focus();
+  assert.equal(waits(), false, 'the keyboard waits');
+});
+
 test('the scroll-to-bottom button is the last child of the scroller and jumps without animating', async () => {
   const messages: ChatMessageView[] = ['1', '2'].map(n => ({
     ...PROMPT,
@@ -2020,7 +2482,7 @@ async function clickDownload(
   answer: (call: number) => Response,
   check: (state: { container: HTMLElement; saved: string[]; calls: () => number }) => Promise<void>,
 ): Promise<void> {
-  window.sessionStorage.setItem('openwa_api_key', 'key-a');
+  window.sessionStorage.setItem('openwa_api_key_id', 'key-a');
   const fetchOriginal = globalThis.fetch;
   const createOriginal = URL.createObjectURL;
   const revokeOriginal = URL.revokeObjectURL;
@@ -2047,7 +2509,7 @@ async function clickDownload(
     URL.createObjectURL = createOriginal;
     URL.revokeObjectURL = revokeOriginal;
     document.createElement = createElementOriginal;
-    window.sessionStorage.removeItem('openwa_api_key');
+    window.sessionStorage.removeItem('openwa_api_key_id');
   }
 }
 
@@ -2094,7 +2556,7 @@ test('a media download waiting to retry after a refusal is cancelled on sign-out
     call => (call === 1 ? poolFull() : new Response(new Blob(['x']), { status: 200 })),
     async ({ container, saved, calls }) => {
       await rtl.waitFor(() => assert.equal(calls(), 1));
-      window.sessionStorage.removeItem('openwa_api_key');
+      window.sessionStorage.removeItem('openwa_api_key_id');
       await new Promise(resolve => setTimeout(resolve, 1_250));
       assert.equal(calls(), 1);
       assert.deepEqual(saved, [], 'the media file was saved after the sign-out');
@@ -2108,7 +2570,7 @@ test('a media download whose retry is answered after sign-out saves no file', as
   const readBlob = retried.blob.bind(retried);
   let read: Promise<Blob> | undefined;
   retried.blob = () => {
-    window.sessionStorage.removeItem('openwa_api_key');
+    window.sessionStorage.removeItem('openwa_api_key_id');
     return (read = readBlob());
   };
   await clickDownload(
@@ -2122,4 +2584,648 @@ test('a media download whose retry is answered after sign-out saves no file', as
       assert.deepEqual(saved, [], 'the media file was saved after the sign-out');
     },
   );
+});
+
+test('outgoing history message without status draws no tick or undefined class while stored message keeps them', () => {
+  const histOutgoing: ChatMessageView = {
+    ...PROMPT,
+    id: 'hist-out',
+    waMessageId: 'true_15551234567@c.us_HIST',
+    from: '15559990000@c.us',
+    to: CHAT.id,
+    body: 'from phone history',
+    direction: 'outgoing',
+    status: undefined,
+    metadata: undefined,
+  };
+  const storedOutgoing: ChatMessageView = {
+    ...histOutgoing,
+    id: 'db-out',
+    waMessageId: 'true_15551234567@c.us_DB',
+    body: 'from stored db',
+    status: 'sent',
+    timestamp: PROMPT.timestamp! + 60,
+  };
+  const { container } = renderThread('operator', [histOutgoing, storedOutgoing]);
+
+  const histWrapper = container.querySelector('[data-wa-message-id="true_15551234567@c.us_HIST"]')!;
+  const histBubble = histWrapper.querySelector('.message-bubble')!;
+  const histSpacer = histWrapper.querySelector('.meta-spacer')!;
+  assert.equal(histWrapper.querySelector('.message-status-icon') === null, true);
+  assert.equal(histSpacer.classList.contains('with-status'), false);
+  assert.equal(histBubble.classList.contains('undefined'), false);
+  assert.ok(histWrapper.querySelector('.delete-btn'), 'outgoing history row with waMessageId stays deletable');
+
+  const dbWrapper = container.querySelector('[data-wa-message-id="true_15551234567@c.us_DB"]')!;
+  assert.ok(dbWrapper.querySelector('.message-status-icon.sent'));
+  assert.equal(dbWrapper.querySelector('.meta-spacer')?.classList.contains('with-status'), true);
+});
+
+test('empty unknown rows render nothing and preserve grouping, day pills, tab stop, and empty state', () => {
+  const groupChat: Chat = {
+    ...CHAT,
+    id: '120363000000000001@g.us',
+    name: 'Group',
+    isGroup: true,
+    kind: 'group',
+  };
+  const baseTs = 1_700_000_000;
+  const rows: ChatMessageView[] = [
+    {
+      ...PROMPT,
+      id: 'g-1',
+      waMessageId: 'wamid.g1',
+      chatId: groupChat.id,
+      from: groupChat.id,
+      author: 'alice@c.us',
+      chatName: 'Alice',
+      body: 'first from alice',
+      timestamp: baseTs,
+      metadata: undefined,
+    },
+    {
+      ...PROMPT,
+      id: 'unk-same-day',
+      waMessageId: 'wamid.unk.1',
+      chatId: groupChat.id,
+      from: groupChat.id,
+      author: 'bob@c.us',
+      chatName: 'Bob',
+      type: 'unknown',
+      body: '',
+      timestamp: baseTs + 30,
+      metadata: undefined,
+    },
+    {
+      ...PROMPT,
+      id: 'g-2',
+      waMessageId: 'wamid.g2',
+      chatId: groupChat.id,
+      from: groupChat.id,
+      author: 'alice@c.us',
+      chatName: 'Alice',
+      body: 'second from alice',
+      timestamp: baseTs + 60,
+      metadata: undefined,
+    },
+    {
+      ...PROMPT,
+      id: 'unk-own-day',
+      waMessageId: 'wamid.unk.2',
+      chatId: groupChat.id,
+      from: groupChat.id,
+      author: 'bob@c.us',
+      chatName: 'Bob',
+      type: 'unknown',
+      body: '',
+      timestamp: baseTs + 86_400,
+      metadata: undefined,
+    },
+    {
+      ...PROMPT,
+      id: 'g-3',
+      waMessageId: 'wamid.g3',
+      chatId: groupChat.id,
+      from: 'me',
+      to: groupChat.id,
+      direction: 'outgoing',
+      status: 'read',
+      body: 'my reply',
+      timestamp: baseTs + 2 * 86_400,
+      metadata: undefined,
+    },
+    {
+      ...PROMPT,
+      id: 'unk-tail',
+      waMessageId: 'wamid.unk.3',
+      chatId: groupChat.id,
+      from: groupChat.id,
+      author: 'bob@c.us',
+      chatName: 'Bob',
+      type: 'unknown',
+      body: '',
+      timestamp: baseTs + 2 * 86_400 + 30,
+      metadata: undefined,
+    },
+  ];
+
+  const { container } = renderThread('operator', rows, groupChat);
+  const wrappers = Array.from(container.querySelectorAll('.message-bubble-wrapper'));
+  assert.deepEqual(
+    wrappers.map(w => w.getAttribute('data-wa-message-id')),
+    ['wamid.g1', 'wamid.g2', 'wamid.g3'],
+  );
+  assert.equal(container.querySelectorAll('.day-separator').length, 2, 'empty unknown on its own day draws no pill');
+  assert.ok(wrappers[0].querySelector('.message-sender')?.textContent === 'Alice');
+  assert.equal(wrappers[0].classList.contains('run-start'), true);
+  assert.equal(
+    wrappers[1].querySelector('.message-sender') === null,
+    true,
+    'same sender run continues past skipped unknown row',
+  );
+  assert.equal(wrappers[1].classList.contains('run-start'), false);
+  const roving = wrappers[2].querySelector<HTMLElement>('[data-roving-message]');
+  assert.equal(roving?.getAttribute('tabindex'), '0', 'trailing skipped unknown row must not steal roving tabIndex');
+
+  rtl.cleanup();
+  const { container: onlyUnknown } = renderThread('operator', [
+    { ...PROMPT, id: 'only-unk', waMessageId: 'wamid.onlyunk', type: 'unknown', body: '', metadata: undefined },
+  ]);
+  assert.equal(onlyUnknown.querySelectorAll('.message-bubble-wrapper').length, 0);
+  assert.ok(
+    onlyUnknown
+      .querySelector('.messages-empty')
+      ?.textContent?.includes('No messages yet. Send the first message to get started!'),
+  );
+});
+
+test('unknown rows with renderable content plus revoked and masked rows still render bubbles', () => {
+  const rows: ChatMessageView[] = [
+    {
+      ...PROMPT,
+      id: 'u-body',
+      waMessageId: 'wamid.ubody',
+      type: 'unknown',
+      body: 'readable fallback',
+      metadata: undefined,
+    },
+    {
+      ...PROMPT,
+      id: 'u-media',
+      waMessageId: 'wamid.umedia',
+      type: 'unknown',
+      body: '',
+      metadata: { media: { mimetype: 'application/pdf', omitted: true } },
+    },
+    {
+      ...PROMPT,
+      id: 'u-quote',
+      waMessageId: 'wamid.uquote',
+      type: 'unknown',
+      body: '',
+      metadata: { quotedMessage: { id: 'q1', body: 'quoted' } },
+    },
+    {
+      ...PROMPT,
+      id: 'u-btn',
+      waMessageId: 'wamid.ubtn',
+      type: 'unknown',
+      body: '',
+      direction: 'incoming',
+      metadata: { buttons: [{ id: 'b1', text: 'Tap' }] },
+    },
+    { ...PROMPT, id: 'rev-1', waMessageId: 'wamid.rev1', type: 'revoked', body: '', metadata: undefined },
+    { ...PROMPT, id: 'mask-1', waMessageId: 'wamid.mask1', type: 'masked', body: '', metadata: undefined },
+  ];
+  const { container } = renderThread('operator', rows);
+  assert.equal(container.querySelectorAll('.message-bubble').length, 6);
+});
+
+test('scroll listener stays attached across re-renders while reading the latest older-page props', () => {
+  let firstCalls = 0;
+  let secondCalls = 0;
+  const { container, rerenderWith, rerenderProps } = renderThread('operator', [PROMPT], CHAT, {
+    hasMoreMessages: false,
+    loadingOlderMessages: false,
+    onLoadOlderMessages: () => {
+      firstCalls++;
+    },
+  });
+  const thread = container.querySelector<HTMLElement>('.room-messages');
+  assert.ok(thread);
+  Object.defineProperty(thread, 'scrollHeight', { value: 2000, configurable: true });
+  Object.defineProperty(thread, 'clientHeight', { value: 400, configurable: true });
+  Object.defineProperty(thread, 'scrollTop', { value: 10, writable: true, configurable: true });
+
+  let scrollAdds = 0;
+  let scrollRemoves = 0;
+  const addOriginal = thread.addEventListener.bind(thread);
+  const removeOriginal = thread.removeEventListener.bind(thread);
+  thread.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: unknown) => {
+    if (type === 'scroll') scrollAdds++;
+    return addOriginal(type, listener, options as AddEventListenerOptions);
+  }) as typeof thread.addEventListener;
+  thread.removeEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: unknown) => {
+    if (type === 'scroll') scrollRemoves++;
+    return removeOriginal(type, listener, options as EventListenerOptions);
+  }) as typeof thread.removeEventListener;
+
+  rerenderWith([PROMPT, { ...PROMPT, id: 'db-2', waMessageId: 'wamid.2', body: 'second' }]);
+  rerenderProps({
+    hasMoreMessages: true,
+    onLoadOlderMessages: () => {
+      secondCalls++;
+    },
+  });
+  rerenderProps({ loadingOlderMessages: true });
+  rerenderProps({ loadingOlderMessages: false });
+
+  assert.equal(scrollAdds, 0, 'scroll listener was re-attached on re-render');
+  assert.equal(scrollRemoves, 0, 'scroll listener was torn down on re-render');
+
+  rtl.fireEvent.scroll(thread);
+  assert.equal(firstCalls, 0);
+  assert.equal(secondCalls, 1, 'scroll listener did not use updated callback and flags');
+});
+
+test('ChatThread is wrapped in React.memo to skip re-renders when props are unchanged', () => {
+  assert.equal((ChatThread as unknown as { $$typeof?: symbol }).$$typeof, Symbol.for('react.memo'));
+});
+
+test('ChatThread suppresses hdCopyOf duplicate image bubbles', () => {
+  const stdPhoto: ChatMessageView = {
+    ...PROMPT,
+    id: 'db-photo-std',
+    waMessageId: 'wamid.photo-std',
+    type: 'image',
+    body: 'Standard photo',
+    metadata: { media: { mimetype: 'image/jpeg', data: 'U1RE' } },
+  };
+  const hdPhoto: ChatMessageView = {
+    ...PROMPT,
+    id: 'db-photo-hd',
+    waMessageId: 'wamid.photo-hd',
+    type: 'image',
+    body: 'Standard photo',
+    metadata: { hdCopyOf: 'wamid.photo-std', media: { mimetype: 'image/jpeg', data: 'SEQ=' } },
+  };
+  const { container } = renderThread('viewer', [stdPhoto, hdPhoto]);
+  assert.ok(container.querySelector('[data-wa-message-id="wamid.photo-std"]'), 'expected standard photo bubble');
+  assert.equal(
+    container.querySelector('[data-wa-message-id="wamid.photo-hd"]') === null,
+    true,
+    'hdCopyOf duplicate bubble must be suppressed',
+  );
+});
+
+test('ChatThread blocks synchronous double-clicks on prompt buttons before React commits and allows retry after failure', async () => {
+  const promptWithTwo: ChatMessageView = {
+    ...PROMPT,
+    metadata: {
+      buttons: [
+        { id: 'y', text: 'Yes' },
+        { id: 'n', text: 'No' },
+      ],
+    },
+  };
+  let callCount = 0;
+  let settleFirst!: (err?: Error) => void;
+  let shouldFail = true;
+
+  renderThread('operator', [promptWithTwo], CHAT, {
+    onClickButton: () => {
+      callCount += 1;
+      return new Promise<void>((resolve, reject) => {
+        settleFirst = err => (err ? reject(err) : resolve());
+      });
+    },
+  });
+
+  const yes = rtl.screen.getByRole('button', { name: 'Yes' });
+  const no = rtl.screen.getByRole('button', { name: 'No' });
+
+  // Dispatch two clicks synchronously before React re-renders: the ref guard must block the second call.
+  rtl.act(() => {
+    yes.click();
+    yes.click();
+    no.click();
+  });
+  assert.equal(callCount, 1, 'synchronous double-clicks must invoke onClickButton only once');
+
+  // Failing the first attempt clears the in-flight guard so the user can retry.
+  await rtl.act(async () => {
+    if (shouldFail) {
+      shouldFail = false;
+      settleFirst(new Error('temporary failure'));
+    }
+    await Promise.resolve();
+  });
+
+  rtl.act(() => {
+    yes.click();
+    yes.click();
+  });
+  assert.equal(callCount, 2, 'retry after failure should invoke onClickButton once and block duplicates');
+
+  await rtl.act(async () => {
+    settleFirst();
+    await Promise.resolve();
+  });
+
+  // Once settled as succeeded, further clicks remain blocked synchronously.
+  rtl.act(() => {
+    yes.click();
+    no.click();
+  });
+  assert.equal(callCount, 2, 'settled prompt must remain blocked against further clicks');
+});
+
+test('ChatThread keeps an in-flight prompt locked across Chat A -> B -> A switches without leaking to Chat B', async () => {
+  const chatB: Chat = { ...CHAT, id: '15559876543@c.us', name: 'Bob' };
+  const promptA: ChatMessageView = {
+    ...PROMPT,
+    id: 'shared-id',
+    waMessageId: 'wamid.shared',
+    chatId: CHAT.id,
+    from: CHAT.id,
+    metadata: {
+      buttons: [
+        { id: 'y', text: 'Yes' },
+        { id: 'n', text: 'No' },
+      ],
+    },
+  };
+  const promptB: ChatMessageView = {
+    ...promptA,
+    chatId: chatB.id,
+    from: chatB.id,
+  };
+
+  let callCount = 0;
+  let settleFirst!: (err?: Error) => void;
+  const view = renderThread('operator', [promptA], CHAT, {
+    onClickButton: () => {
+      callCount += 1;
+      return new Promise<void>((resolve, reject) => {
+        settleFirst = err => (err ? reject(err) : resolve());
+      });
+    },
+  });
+
+  // Start request 1 on Chat A.
+  rtl.act(() => {
+    rtl.screen.getByRole('button', { name: 'Yes' }).click();
+  });
+  assert.equal(callCount, 1);
+
+  // Switch to Chat B with the exact same message id: Chat B's prompt must stay unlocked.
+  view.rerenderProps({ activeChat: chatB });
+  view.rerenderWith([promptB]);
+  const yesB = rtl.screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement;
+  assert.equal(yesB.disabled, false, 'in-flight prompt on Chat A must not lock Chat B');
+
+  // Return to Chat A while request 1 is still pending: prompt P1 must remain locked.
+  view.rerenderProps({ activeChat: CHAT });
+  view.rerenderWith([promptA]);
+  const [yesA, noA] = Array.from(view.container.querySelectorAll<HTMLButtonElement>('.message-prompt-button'));
+  assert.ok(yesA && noA, 'expected both prompt buttons on Chat A');
+  assert.equal(yesA.disabled, true, 'returning to Chat A must re-hydrate the in-flight lock');
+  assert.equal(noA.disabled, true, 'sibling button must also stay locked while in flight');
+  assert.ok(yesA.querySelector('.animate-spin'), 'loading spinner must re-hydrate for the in-flight button');
+
+  rtl.act(() => {
+    yesA.click();
+    noA.click();
+  });
+  assert.equal(callCount, 1, 'clicking after Chat A -> B -> A must not fire a duplicate request');
+
+  // Settling request 1 while back on Chat A transitions P1 to answered and keeps it locked.
+  await rtl.act(async () => {
+    settleFirst();
+    await Promise.resolve();
+  });
+  const settledYesA = rtl.screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement;
+  assert.equal(settledYesA.disabled, true);
+  assert.equal(settledYesA.classList.contains('answered'), true);
+  assert.equal(settledYesA.classList.contains('selected'), true);
+});
+
+test('ChatThread unlocks a prompt on failure after Chat A -> B -> A round-trip and retains settled state if resolved on Chat B', async () => {
+  const chatB: Chat = { ...CHAT, id: '15559876543@c.us', name: 'Bob' };
+  const promptA: ChatMessageView = {
+    ...PROMPT,
+    id: 'p-roundtrip',
+    waMessageId: 'wamid.roundtrip',
+    chatId: CHAT.id,
+    from: CHAT.id,
+  };
+  const promptB: ChatMessageView = {
+    ...promptA,
+    id: 'p-b',
+    waMessageId: 'wamid.b',
+    chatId: chatB.id,
+    from: chatB.id,
+  };
+
+  let callCount = 0;
+  let settle!: (err?: Error) => void;
+  const view = renderThread('operator', [promptA], CHAT, {
+    onClickButton: () => {
+      callCount += 1;
+      return new Promise<void>((resolve, reject) => {
+        settle = err => (err ? reject(err) : resolve());
+      });
+    },
+  });
+
+  // First click -> A -> B -> A -> fails -> unlocks for retry.
+  rtl.act(() => {
+    rtl.screen.getByRole('button', { name: 'Yes' }).click();
+  });
+  view.rerenderProps({ activeChat: chatB });
+  view.rerenderWith([promptB]);
+  view.rerenderProps({ activeChat: CHAT });
+  view.rerenderWith([promptA]);
+
+  await rtl.act(async () => {
+    settle(new Error('network blip'));
+    await Promise.resolve();
+  });
+  const yesA = rtl.screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement;
+  assert.equal(yesA.disabled, false, 'failed request must unlock prompt after returning to Chat A');
+
+  // Second click -> switch to Chat B -> resolves while on Chat B -> return to Chat A sees answered state.
+  rtl.act(() => {
+    yesA.click();
+  });
+  assert.equal(callCount, 2);
+  view.rerenderProps({ activeChat: chatB });
+  view.rerenderWith([promptB]);
+
+  await rtl.act(async () => {
+    settle();
+    await Promise.resolve();
+  });
+  assert.equal(
+    (rtl.screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement).disabled,
+    false,
+    'settling Chat A while viewing Chat B must not affect Chat B',
+  );
+
+  view.rerenderProps({ activeChat: CHAT });
+  view.rerenderWith([promptA]);
+  const settledYesA = rtl.screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement;
+  assert.equal(settledYesA.disabled, true);
+  assert.equal(settledYesA.classList.contains('answered'), true);
+});
+
+test('ChatThread with lifted useChatMessageActions locks prompts across room close, tab switch, and session switch unmount/remount cycles', async () => {
+  const { QueryClient, QueryClientProvider } = await import('@tanstack/react-query');
+  const { ToastProvider } = await import('../Toast.tsx');
+  const { useChatMessageActions } = await import('../../hooks/useChatMessageActions.ts');
+
+  const chatB: Chat = { ...CHAT, id: '15559876543@c.us', name: 'Bob' };
+  const promptA: ChatMessageView = {
+    ...PROMPT,
+    id: 'p-lifted-a',
+    waMessageId: 'wamid.lifted-1',
+    chatId: CHAT.id,
+    from: CHAT.id,
+    metadata: {
+      buttons: [
+        { id: 'y', text: 'Yes' },
+        { id: 'n', text: 'No' },
+      ],
+    },
+  };
+  const promptA2: ChatMessageView = {
+    ...promptA,
+    id: 'p-lifted-a2',
+    waMessageId: 'wamid.lifted-2',
+  };
+  const promptB: ChatMessageView = {
+    ...promptA,
+    chatId: chatB.id,
+    from: chatB.id,
+  };
+
+  let fetchCount = 0;
+  let settleNext!: (ok: boolean) => void;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (() => {
+    fetchCount += 1;
+    return new Promise<Response>(resolve => {
+      settleNext = ok =>
+        resolve(
+          new Response(JSON.stringify(ok ? { messageId: `ok-${fetchCount}`, timestamp: 1 } : { message: 'boom' }), {
+            status: ok ? 200 : 500,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+    });
+  }) as typeof fetch;
+
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 1_000 } } });
+  const containerRef = createRef<HTMLDivElement>();
+  const noop = () => {};
+
+  function Harness({
+    sessionId,
+    activeChat,
+    tab,
+    messages,
+  }: {
+    sessionId: string;
+    activeChat: Chat | null;
+    tab: 'chats' | 'status';
+    messages: ChatMessageView[];
+  }) {
+    const { handleClickButton, buttonPromptState } = useChatMessageActions({
+      selectedSessionId: sessionId,
+      activeChatId: tab === 'chats' ? activeChat?.id : undefined,
+      selectedSessionPhone: '15550000000',
+    });
+    if (tab !== 'chats' || !activeChat) return createElement('div', { 'data-testid': 'unmounted-thread' });
+    return createElement(ChatThread, {
+      sessionId,
+      activeChat,
+      messages,
+      loadingMessages: false,
+      messagesError: false,
+      messagesContainerRef: containerRef,
+      hasMoreMessages: false,
+      loadingOlderMessages: false,
+      onLoadOlderMessages: noop,
+      onMediaLoad: noop,
+      measureMedia: noop,
+      onOpenImage: noop,
+      onReply: noop,
+      onReact: noop,
+      onDelete: noop,
+      onClickButton: handleClickButton,
+      buttonPromptState,
+    });
+  }
+
+  window.sessionStorage.setItem('openwa_user_role', 'operator');
+  const tree = (sessionId: string, activeChat: Chat | null, tab: 'chats' | 'status', messages: ChatMessageView[]) =>
+    createElement(
+      QueryClientProvider,
+      { client: queryClient },
+      createElement(
+        RoleProvider,
+        null,
+        createElement(ToastProvider, null, createElement(Harness, { sessionId, activeChat, tab, messages })),
+      ),
+    );
+
+  try {
+    const view = rtl.render(tree('s1', CHAT, 'chats', [promptA]));
+
+    // 1. Click Yes on (s1, CHAT), then close room (ChatThread unmounts) and reopen while still in flight.
+    rtl.act(() => {
+      rtl.screen.getByRole('button', { name: 'Yes' }).click();
+    });
+    assert.equal(fetchCount, 1);
+
+    view.rerender(tree('s1', null, 'chats', []));
+    assert.ok(rtl.screen.getByTestId('unmounted-thread'));
+    view.rerender(tree('s1', CHAT, 'chats', [promptA]));
+
+    const [yesReopened, noReopened] = Array.from(
+      view.container.querySelectorAll<HTMLButtonElement>('.message-prompt-button'),
+    );
+    assert.equal(yesReopened.disabled, true, 'in-flight lock must survive room close -> reopen');
+    assert.equal(noReopened.disabled, true);
+    assert.ok(yesReopened.querySelector('.animate-spin'));
+    rtl.act(() => {
+      yesReopened.click();
+      noReopened.click();
+    });
+    assert.equal(fetchCount, 1);
+
+    // 2. Switch tab to Status (unmounts ChatThread), settle request while unmounted, switch back -> answered!
+    view.rerender(tree('s1', CHAT, 'status', [promptA]));
+    await rtl.act(async () => {
+      settleNext(true);
+      await Promise.resolve();
+    });
+    view.rerender(tree('s1', CHAT, 'chats', [promptA]));
+    const settledYes = rtl.screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement;
+    assert.equal(settledYes.disabled, true);
+    assert.equal(settledYes.classList.contains('answered'), true);
+    assert.equal(settledYes.classList.contains('selected'), true);
+
+    // 3. Direct Chat A -> B -> A switch isolates Chat B and preserves Chat A's settled lock.
+    view.rerender(tree('s1', chatB, 'chats', [promptB]));
+    assert.equal((rtl.screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement).disabled, false);
+    view.rerender(tree('s1', CHAT, 'chats', [promptA]));
+    assert.equal((rtl.screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement).disabled, true);
+
+    // 4. Session switch (s1 -> s2 -> s1) preserves an in-flight lock on s1, isolates s2, and unlocks on failure.
+    view.rerender(tree('s1', CHAT, 'chats', [promptA2]));
+    rtl.act(() => {
+      rtl.screen.getByRole('button', { name: 'Yes' }).click();
+    });
+    assert.equal(fetchCount, 2);
+
+    view.rerender(tree('s2', CHAT, 'chats', [promptA2]));
+    assert.equal((rtl.screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement).disabled, false);
+
+    view.rerender(tree('s1', CHAT, 'chats', [promptA2]));
+    const [yesS1] = Array.from(view.container.querySelectorAll<HTMLButtonElement>('.message-prompt-button'));
+    assert.equal(yesS1.disabled, true, 'session switch -> back must preserve in-flight lock on s1');
+
+    // Rejecting while back on remounted ChatThread unlocks for retry.
+    await rtl.act(async () => {
+      settleNext(false);
+      await Promise.resolve();
+    });
+    await rtl.waitFor(() =>
+      assert.equal((rtl.screen.getByRole('button', { name: 'Yes' }) as HTMLButtonElement).disabled, false),
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    queryClient.clear();
+  }
 });

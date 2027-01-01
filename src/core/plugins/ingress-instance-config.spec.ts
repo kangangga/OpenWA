@@ -62,7 +62,13 @@ function job(
 }
 
 /** The fields of the worker payload these specs assert on. */
-type WebhookCall = { config?: Record<string, unknown>; verified?: boolean; sessionId?: string };
+type WebhookCall = {
+  config?: Record<string, unknown>;
+  verified?: boolean;
+  sessionId?: string;
+  deliveryId?: string;
+  dedupKey?: string;
+};
 
 /** Builds a bridge whose dispatch path is real; only the worker host and the instance store are fakes. */
 function makeBridge(opts: {
@@ -118,6 +124,18 @@ function makeBridge(opts: {
 }
 
 describe('ingress dispatch resolves config per INSTANCE, not per session scope', () => {
+  it('passes the provider id to the handler when the stored delivery uses a different key', async () => {
+    const { bridge, calls } = makeBridge({ rows: [instanceRow('acct-a', {}, SHARED_SCOPE)] });
+    const data = job('acct-a');
+    Object.assign(data.payload, { providerDeliveryId: 'provider-17' });
+
+    await bridge.dispatchWebhookForInstance(data);
+
+    expect(calls[0].deliveryId).toBe('provider-17');
+    expect(calls[0].dedupKey).toBe('delivery-acct-a');
+    expect(data.deliveryId).toBe('delivery-acct-a');
+  });
+
   it('hands each instance its own credentials when two instances share one session scope', async () => {
     const a = instanceRow('acct-a', { apiToken: 'token-A' }, SHARED_SCOPE);
     const b = instanceRow('acct-b', { apiToken: 'token-B' }, SHARED_SCOPE);
@@ -501,5 +519,106 @@ describe('ingress dispatch keeps what was decided when the delivery was admitted
 
     await expect(bridge.dispatchWebhookForInstance(job('acct-a', null))).rejects.toThrow(/rebound/);
     expect(calls).toHaveLength(0);
+  });
+
+  it('does not leak projected baseConfig keys from one wildcard instance to a sparse wildcard sibling', async () => {
+    const wildcardA = instanceRow('acct-a', { apiUrl: 'https://a.example', apiToken: 'token-A' }, null);
+    const wildcardB = instanceRow('acct-b', { apiUrl: 'https://b.example' }, '*');
+    const { bridge, calls } = makeBridge({
+      rows: [wildcardA, wildcardB],
+      baseConfig: { apiUrl: 'https://a.example', apiToken: 'token-A' },
+    });
+
+    await bridge.dispatchWebhookForInstance(job('acct-b', null));
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].config).toEqual({ apiUrl: 'https://b.example' });
+    expect(calls[0].config).not.toHaveProperty('apiToken');
+  });
+
+  it('withholds plugin.config from concrete instances while an enabled wildcard instance exists, and restores it when no wildcard is enabled', async () => {
+    const wildcard = instanceRow('acct-wild', { apiUrl: 'https://wild.example', apiToken: 'token-W' }, null);
+    const concrete = instanceRow('acct-conc', { label: 'tenant-1' }, 'S1');
+    const { bridge, calls } = makeBridge({
+      rows: [wildcard, concrete],
+      baseConfig: { apiUrl: 'https://wild.example', apiToken: 'token-W' },
+      sessionConfig: { S1: { inboxId: '42' } },
+    });
+
+    await bridge.dispatchWebhookForInstance(job('acct-conc', 'S1'));
+
+    expect(calls).toHaveLength(1);
+    // Concrete instance still receives its own sessionConfig slice and instance config,
+    // without inheriting the wildcard-projected plugin.config keys.
+    expect(calls[0].config).toEqual({ inboxId: '42', label: 'tenant-1' });
+    expect(calls[0].config).not.toHaveProperty('apiUrl');
+    expect(calls[0].config).not.toHaveProperty('apiToken');
+
+    // Once the wildcard instance is disabled (wildcardCount === 0), plugin.config applies again.
+    const disabledWildcard = { ...wildcard, enabled: false };
+    const { bridge: noWildBridge, calls: noWildCalls } = makeBridge({
+      rows: [disabledWildcard, concrete],
+      baseConfig: { apiUrl: 'https://base.example' },
+      sessionConfig: { S1: { inboxId: '42' } },
+    });
+
+    await noWildBridge.dispatchWebhookForInstance(job('acct-conc', 'S1'));
+
+    expect(noWildCalls[0].config).toEqual({ apiUrl: 'https://base.example', inboxId: '42', label: 'tenant-1' });
+  });
+
+  it('fails closed on list() errors for concrete instances by withholding both plugin.config and sessionConfig', async () => {
+    const concrete = instanceRow('acct-conc', { label: 'tenant-1' }, 'S1');
+    const calls: WebhookCall[] = [];
+    const sandboxHosts = new Map<string, PluginWorkerHost>([
+      [
+        PLUGIN_ID,
+        {
+          dispatchWebhook: (payload: WebhookCall) => {
+            calls.push(payload);
+            return Promise.resolve({ ok: true, status: 200 });
+          },
+        } as unknown as PluginWorkerHost,
+      ],
+    ]);
+    const plugins = new Map<string, LoadedPlugin>([
+      [
+        PLUGIN_ID,
+        {
+          manifest: manifest(),
+          status: PluginStatus.ENABLED,
+          config: { apiUrl: 'https://wild.example', apiToken: 'token-W' },
+          sessionConfig: { S1: { inboxId: '42' } },
+        } as unknown as LoadedPlugin,
+      ],
+    ]);
+    const hostServices = {
+      getPluginInstancePort: () => ({
+        resolve: () => Promise.resolve(concrete),
+        list: () => Promise.reject(new Error('transient db outage')),
+      }),
+    } as unknown as PluginHostServices;
+    const bridge = new PluginSandboxBridge(
+      createLogger('test'),
+      new HookManager(),
+      undefined as unknown as PluginCapabilityContext,
+      hostServices,
+      undefined as unknown as ConfigService,
+      undefined as unknown as PluginStorageService,
+      plugins,
+      sandboxHosts,
+      new Map(),
+      '/plugins',
+      (() => undefined) as never,
+      () => '/plugins/index.js',
+    );
+
+    await bridge.dispatchWebhookForInstance(job('acct-conc', 'S1'));
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].config).toEqual({ label: 'tenant-1' });
+    expect(calls[0].config).not.toHaveProperty('apiUrl');
+    expect(calls[0].config).not.toHaveProperty('apiToken');
+    expect(calls[0].config).not.toHaveProperty('inboxId');
   });
 });

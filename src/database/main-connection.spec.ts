@@ -10,6 +10,7 @@ import { CreateAuthAuditTables1779900000000 } from './migrations-main/1779900000
 import { AddApiKeyAllowedChats1786600000000 } from './migrations-main/1786600000000-AddApiKeyAllowedChats';
 import {
   createMainDataSource,
+  isSharedMainDatabase,
   MainSchemaMismatchError,
   mainConnectionOptions,
   retryMainConnection,
@@ -196,6 +197,37 @@ describe('main connection', () => {
     expect(mainConnectionOptions(config()).name).toBe('main');
   });
 
+  describe('SQLite journal mode pragmas', () => {
+    it('enables WAL mode and synchronous=NORMAL by default on file-backed SQLite', async () => {
+      const ds = await boot();
+      try {
+        const [{ journal_mode: mode }] = await ds.query<Array<{ journal_mode: string }>>('PRAGMA journal_mode');
+        const [{ synchronous }] = await ds.query<Array<{ synchronous: number }>>('PRAGMA synchronous');
+        expect(mode.toLowerCase()).toBe('wal');
+        expect(synchronous).toBe(1);
+      } finally {
+        await ds.destroy();
+      }
+    });
+
+    it('converts an existing WAL database back to DELETE mode and synchronous=FULL when opted out', async () => {
+      const walDs = await boot();
+      await walDs.destroy();
+
+      const deleteDs = await createMainDataSource(
+        mainConnectionOptions(config({ 'database.database': file, 'database.journalMode': 'DELETE' })),
+      );
+      try {
+        const [{ journal_mode: mode }] = await deleteDs.query<Array<{ journal_mode: string }>>('PRAGMA journal_mode');
+        const [{ synchronous }] = await deleteDs.query<Array<{ synchronous: number }>>('PRAGMA synchronous');
+        expect(mode.toLowerCase()).toBe('delete');
+        expect(synchronous).toBe(2);
+      } finally {
+        await deleteDs.destroy();
+      }
+    });
+  });
+
   describe('schema mismatch', () => {
     /** A file this release migrated, then rebuilt by a release older than the chat-scope column. */
     const rebuiltByOlderRelease = async (): Promise<void> => {
@@ -334,6 +366,79 @@ describe('main connection', () => {
     it('fails the boot at once on a mismatch but retries anything else', () => {
       expect(retryMainConnection(new MainSchemaMismatchError('x'))).toBe(false);
       expect(retryMainConnection(new Error('SQLITE_BUSY'))).toBe(true);
+    });
+  });
+
+  describe('isSharedMainDatabase', () => {
+    it('detects shared PostgreSQL from a DataSource, Repository, or ConfigService', () => {
+      expect(isSharedMainDatabase({ options: { type: 'postgres' } } as unknown as DataSource)).toBe(true);
+      expect(isSharedMainDatabase({ options: { type: 'better-sqlite3' } } as unknown as DataSource)).toBe(false);
+
+      expect(isSharedMainDatabase({ manager: { connection: { options: { type: 'postgres' } } } })).toBe(true);
+      expect(isSharedMainDatabase({ manager: { connection: { options: { type: 'better-sqlite3' } } } })).toBe(false);
+      expect(isSharedMainDatabase({})).toBe(false);
+
+      expect(isSharedMainDatabase(config({ 'database.type': 'postgres' }))).toBe(true);
+      expect(isSharedMainDatabase(config({ 'database.type': 'sqlite' }))).toBe(false);
+      expect(isSharedMainDatabase(config())).toBe(false);
+
+      expect(isSharedMainDatabase(null)).toBe(false);
+      expect(isSharedMainDatabase(undefined)).toBe(false);
+    });
+  });
+
+  describe('PostgreSQL custom schema column verification', () => {
+    it('queries information_schema.columns with the configured schema instead of current_schema()', async () => {
+      const queries: Array<{ sql: string; params?: unknown[] }> = [];
+      const fakeMigrator = {
+        options: { type: 'postgres', schema: 'tenant_main', database: 'openwa' },
+        migrations: [],
+        entityMetadatas: [{ tableName: 'api_keys', columns: [{ databaseName: 'id' }] }],
+        initialize: jest.fn().mockResolvedValue(undefined),
+        destroy: jest.fn().mockResolvedValue(undefined),
+        runMigrations: jest.fn().mockResolvedValue([]),
+        createQueryRunner: jest.fn().mockReturnValue({
+          hasTable: jest.fn().mockResolvedValue(false),
+          release: jest.fn().mockResolvedValue(undefined),
+        }),
+        driver: {
+          options: { type: 'postgres', schema: 'tenant_main', database: 'openwa' },
+          escape: (name: string) => `"${name}"`,
+          buildTableName: (name: string) => name,
+        },
+        query: jest.fn((sql: string, params?: unknown[]) => {
+          queries.push({ sql, params });
+          if (sql.includes('EXTRACT(TIMEZONE')) {
+            return Promise.resolve([{ zone: 'UTC', offset_seconds: 0, offset_seconds_later: 0 }]);
+          }
+          return Promise.resolve([{ name: 'id' }]);
+        }),
+      };
+      const fakeRuntime = {
+        options: { type: 'postgres', schema: 'tenant_main', database: 'openwa' },
+        initialize: jest.fn().mockResolvedValue(undefined),
+        destroy: jest.fn().mockResolvedValue(undefined),
+        query: jest.fn().mockResolvedValue([{ offset_seconds: 0, offset_seconds_later: 0 }]),
+        driver: { master: { on: jest.fn(), off: jest.fn() }, obtainMasterConnection: jest.fn() },
+      };
+      let created = 0;
+      const ds = await createMainDataSource(
+        { type: 'postgres', host: '127.0.0.1', port: 5432, database: 'openwa', schema: 'tenant_main' },
+        {
+          createLockClient: () => ({
+            connect: jest.fn().mockResolvedValue(undefined),
+            query: jest.fn().mockResolvedValue({ rows: [] }),
+            end: jest.fn().mockResolvedValue(undefined),
+          }),
+          createDataSource: () => (created++ === 0 ? fakeMigrator : fakeRuntime) as unknown as DataSource,
+        },
+      );
+
+      expect(ds).toBe(fakeRuntime);
+      expect(queries).toContainEqual({
+        sql: 'SELECT column_name AS name FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2',
+        params: ['tenant_main', 'api_keys'],
+      });
     });
   });
 });

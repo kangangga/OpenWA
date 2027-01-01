@@ -10,15 +10,19 @@ import type { ToastContextValue } from '../hooks/useToast.ts';
 let rtl: typeof import('@testing-library/react');
 let ToastProvider: (typeof import('./Toast.tsx'))['ToastProvider'];
 let useToast: (typeof import('../hooks/useToast.ts'))['useToast'];
+let REQUEST_TIMEOUT_MESSAGE: string;
+let i18nT: (key: string) => string;
 
 before(async () => {
   const { installJsdomGlobals } = await import('../test-helpers/jsdom.ts');
   await installJsdomGlobals();
-  const { i18nReady } = await import('../i18n/index.ts');
+  const { i18nReady, default: i18n } = await import('../i18n/index.ts');
   await i18nReady;
+  i18nT = key => i18n.t(key) as string;
   rtl = await import('@testing-library/react');
   ({ ToastProvider } = await import('./Toast.tsx'));
   ({ useToast } = await import('../hooks/useToast.ts'));
+  ({ REQUEST_TIMEOUT_MESSAGE } = await import('../services/api.ts'));
 });
 
 afterEach(() => rtl.cleanup());
@@ -77,7 +81,31 @@ test('an error that only mentions a failed load or a gateway status keeps its ow
     raise([
       ['Install failed', download],
       ['Send failed', upstream],
+      ['Catalog failed', 'Failed to fetch plugin catalog: Upstream returned HTTP 404'],
     ]),
-    ['Install failed', 'Send failed'],
+    ['Install failed', 'Send failed', 'Catalog failed'],
   );
+});
+
+test('a request the gateway did not answer in time shows the localized detail', () => {
+  let toast!: ToastContextValue;
+  function Probe() {
+    toast = useToast();
+    return null;
+  }
+  const { container } = rtl.render(createElement(ToastProvider, null, createElement(Probe)));
+  rtl.act(() => {
+    toast.error("Couldn't save", REQUEST_TIMEOUT_MESSAGE);
+  });
+  assert.equal(container.querySelector('.toast-title')?.textContent, "Couldn't save");
+  const detail = container.querySelector('.toast-message')?.textContent;
+  assert.equal(detail, i18nT('toast.requestTimeout'));
+  assert.notEqual(detail, REQUEST_TIMEOUT_MESSAGE);
+
+  // Most pages put the reason into the title.
+  rtl.act(() => {
+    toast.error(`Failed to create webhook: ${REQUEST_TIMEOUT_MESSAGE}`);
+  });
+  const titles = Array.from(container.querySelectorAll('.toast-title'), title => title.textContent);
+  assert.equal(titles[1], `Failed to create webhook: ${i18nT('toast.requestTimeout')}`);
 });

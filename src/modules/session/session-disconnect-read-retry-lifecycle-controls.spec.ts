@@ -43,6 +43,7 @@ function fixture() {
   };
   const manager = {
     delete: jest.fn().mockResolvedValue({ affected: 0 }),
+    update: jest.fn(),
     remove: jest.fn(() => {
       rowPresent = false;
       return Promise.resolve(stored);
@@ -75,6 +76,7 @@ function fixture() {
       return engine;
     }),
     purgeSessionData: jest.fn().mockResolvedValue(undefined),
+    hasAuthCredentials: jest.fn().mockReturnValue(true),
   };
 
   const errors = new Map<string, string>();
@@ -102,7 +104,7 @@ function fixture() {
     factory as never,
     registry,
     { clear: jest.fn() } as never,
-    {} as never,
+    { settleParkedChanges: jest.fn().mockResolvedValue(undefined) } as never,
     errorStore as never,
     restrictions as never,
     presence as never,
@@ -266,7 +268,7 @@ describe('terminal unlink carried by a pending disconnect read retry across life
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  it('audits the unlink without clearing phone on the row when stopOrphanEngines() runs after ownership was lost', async () => {
+  it('suppresses audit, phone clear, and announcement when stopOrphanEngines() runs after ownership was lost', async () => {
     const f = fixture();
     await f.lifecycle.start(ID);
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask', 'Date'] });
@@ -279,8 +281,8 @@ describe('terminal unlink carried by a pending disconnect read retry across life
     await f.lifecycle.stopOrphanEngines([ID]);
 
     expect(f.stored.phone).toBe(BOUND);
-    expect(f.unlinkAudits()).toHaveLength(1);
-    expect(f.announced()).toEqual(['LOGOUT']);
+    expect(f.unlinkAudits()).toHaveLength(0);
+    expect(f.announced()).toEqual([]);
     expect(jest.getTimerCount()).toBe(0);
   });
 

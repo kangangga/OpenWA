@@ -1,6 +1,7 @@
 import { BadRequestException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { ZodError } from 'zod';
 import { containsNul } from '../../common/validation/no-nul-character';
+import { hasBlockedCapabilities } from '../../modules/auth/api-key-permissions';
 import type { AuthService } from '../../modules/auth/auth.service';
 import type { ChatScopeService } from '../../modules/auth/chat-scope.service';
 import type { AnyToolDescriptor } from './tool-descriptor';
@@ -67,6 +68,10 @@ export async function invokeTool(
       throw new ForbiddenException('API key lacks the required role');
     }
 
+    if (hasBlockedCapabilities(apiKey)) {
+      throw new ForbiddenException('API key with capability restrictions cannot invoke MCP tools');
+    }
+
     // Restricted keys may reach only explicitly fenced, filtered or chat-independent tools.
     if ((apiKey.allowedChats?.length ?? 0) > 0 && (!tool.chatScope || !chatScope)) {
       throw new ForbiddenException('API key is restricted to selected chats');
@@ -97,12 +102,14 @@ export async function invokeTool(
       if (typeof tool.chatScope !== 'string') {
         const fields = tool.chatScope ?? [];
         if (fields.length === 0) throw new ForbiddenException('API key is restricted to selected chats');
+        // The allowlist is the same for every field, so it is compiled once.
+        const scope = chatScope.scopeFor(apiKey);
         for (const field of fields) {
           const chatId = values[field];
           if (typeof chatId !== 'string' || !chatId.trim()) {
             throw new ForbiddenException(`${field} is required for a key restricted to selected chats`);
           }
-          if (!(await chatScope.allows(apiKey, chatId))) {
+          if (!(await chatScope.allows(apiKey, chatId, scope))) {
             throw new ForbiddenException('API key not authorized for this chat');
           }
         }

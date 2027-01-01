@@ -5,11 +5,16 @@ import { EngineRegistry } from '../../engine/engine-registry.service';
 import { type IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
 import { HookManager, type HookContext } from '../../core/hooks';
 import { Session } from '../session/entities/session.entity';
-import { Message, MessageDirection } from './entities/message.entity';
+import { Message, MessageDirection, MessageStatus } from './entities/message.entity';
+import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
+import { PacingChatSpelling } from './entities/pacing-chat-spelling.entity';
 import { MessageSendService } from './message-send.service';
 import { SEND_PACING_LIMITED, SendPacingService } from './send-pacing.service';
 import { computeSendPacingConfig } from './send-pacing.config';
 import { closeSessionWrites } from '../../common/utils/session-write-scope';
+import { markNeverWritten } from '../../common/errors/engine-not-sent.error';
+import { runClaimedSend } from './idempotency/run-idempotent-send';
+import type { SendIdempotencyService } from './idempotency/send-idempotency.service';
 
 const NOW = new Date('2026-06-01T12:00:00Z');
 const deferred = () => {
@@ -60,7 +65,7 @@ describe('MessageSendService preparation pacing', () => {
     ds = new DataSource({
       type: 'better-sqlite3',
       database: ':memory:',
-      entities: [Session, Message],
+      entities: [Session, Message, PacingChatSpelling],
       synchronize: true,
     });
     await ds.initialize();
@@ -108,6 +113,92 @@ describe('MessageSendService preparation pacing', () => {
     delete process.env.SIMULATE_TYPING;
     jest.restoreAllMocks();
     await ds.destroy();
+  });
+
+  describe('with a minimum gap or an hourly cap', () => {
+    const text = (body: string) => sender.sendText('s1', { chatId: 'first@c.us', text: body });
+    const refusal = async (promise: Promise<unknown>) => {
+      const error = await promise.then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      return error instanceof HttpException ? (error.getResponse() as { reason?: string }).reason : error;
+    };
+    beforeEach(() => {
+      pacingConfig.enabled = false;
+      pacingConfig.minGapMs = 4_000;
+    });
+
+    it('keeps two texts that far apart at the engine, whatever their typing pauses are', async () => {
+      delete process.env.SIMULATE_TYPING;
+      engine.sendChatState = jest.fn().mockResolvedValue(undefined);
+      const reached: number[] = [];
+      engine.sendTextMessage.mockImplementation(() => {
+        reached.push(Date.now());
+        return Promise.resolve({ id: `sent-${reached.length}`, timestamp: 1 });
+      });
+      // The longest pause for the first text, a short one for the second, which is tried every 500 ms.
+      const first = text('x'.repeat(1_000));
+      let second: Promise<unknown> | undefined;
+      for (let i = 0; i < 40 && reached.length < 2; i++) {
+        await jest.advanceTimersByTimeAsync(500);
+        if (second) continue;
+        const attempt = text('ok');
+        const settled = await Promise.race([
+          refusal(attempt),
+          new Promise(resolve => setImmediate(() => setImmediate(() => resolve('passed')))),
+        ]);
+        if (settled !== 'min_gap') second = attempt;
+      }
+      await Promise.all([first, second]);
+
+      expect(reached).toHaveLength(2);
+      expect(reached[1] - reached[0]).toBeGreaterThanOrEqual(4_000);
+    });
+
+    it('does not count a send that never went out', async () => {
+      hooks.register('moderation', 'message:sending', () => Promise.resolve({ continue: false }));
+      await expect(text('blocked')).rejects.toThrow('blocked by plugin');
+      hooks.unregisterPlugin('moderation');
+      await expect(sender.sendImage('s1', { chatId: 'first@c.us' })).rejects.toThrow(HttpException);
+      engines.delete('s1');
+      await expect(text('stopped')).rejects.toThrow('not active');
+      engines.set('s1', engine as unknown as IWhatsAppEngine);
+      engine.sendTextMessage.mockRejectedValueOnce(new HttpException('no such chat', 400));
+      await expect(text('nobody')).rejects.toThrow('no such chat');
+
+      await text('goes out');
+      expect(await refusal(text('too soon'))).toBe('min_gap');
+    });
+
+    it.each([false, true])(
+      'counts one toward the hourly cap unless it proves not to go out (caps on: %p)',
+      async on => {
+        pacingConfig = { ...pacingConfig, enabled: on, warmupSchedule: [100], minGapMs: null, maxPerHour: 2 };
+        hooks.register('moderation', 'message:sending', () => Promise.resolve({ continue: false }));
+        await expect(text('blocked')).rejects.toThrow('blocked by plugin');
+        hooks.unregisterPlugin('moderation');
+        await expect(sender.sendImage('s1', { chatId: 'first@c.us' })).rejects.toThrow(HttpException);
+        // Tried again and again while the session is not connected, which leaves a FAILED row each time.
+        for (let i = 0; i < 3; i++) {
+          engine.sendTextMessage.mockRejectedValueOnce(new EngineNotReadyError());
+          await expect(text('too early')).rejects.toThrow(EngineNotReadyError);
+        }
+        // To a group the account has left, which WhatsApp refuses before the message is written.
+        engine.sendTextMessage.mockRejectedValueOnce(markNeverWritten(new Error('forbidden')));
+        await expect(text('left')).rejects.toThrow('forbidden');
+        // Under an Idempotency-Key whose claim is not its own any more.
+        const store = { handOver: jest.fn().mockRejectedValue(new Error('claim taken over')), release: jest.fn() };
+        const claimed = runClaimedSend(store as unknown as SendIdempotencyService, 'claim', () => text('keyed'));
+        await expect(claimed).rejects.toThrow('claim taken over');
+        await expect(messages.countBy({ status: MessageStatus.FAILED })).resolves.toBe(5);
+
+        engine.sendTextMessage.mockRejectedValueOnce(new Error('timeout'));
+        await expect(text('perhaps')).rejects.toThrow('timeout');
+        await text('goes out');
+        expect(await refusal(text('one too many'))).toBe('hourly_cap');
+      },
+    );
   });
 
   it.each(['daily', 'cold'])('holds the %s allowance while a hook takes more than five minutes', async cap => {
@@ -424,5 +515,94 @@ describe('MessageSendService preparation pacing', () => {
     expect(await old).toMatchObject({ status: 404 });
     expect(engine.sendTextMessage).toHaveBeenCalledTimes(1);
     expect(await messages.count()).toBe(1);
+  });
+
+  describe('a send WhatsApp files under another chat', () => {
+    /** As a caller writes the number, and as WhatsApp answered a send to it: no spelling rule folds the two. */
+    const WROTE = '6281234567890@c.us';
+    const RESOLVED = '628123456789@c.us';
+    const pairings = () => ds.getRepository(PacingChatSpelling);
+    const sendTo = (chatId: string) => sender.sendText('s1', { chatId, text: 'hi' });
+    /** Whether `promise` settles within some turns of the event loop, with no timer let run. */
+    const settles = async (promise: Promise<unknown>): Promise<boolean> => {
+      let settled = false;
+      promise.then(
+        () => (settled = true),
+        () => (settled = true),
+      );
+      for (let turn = 0; turn < 100 && !settled; turn++) await new Promise(resolve => setImmediate(resolve));
+      return settled;
+    };
+    const stored = async (): Promise<number> => {
+      for (let turn = 0; turn < 100 && (await pairings().count()) === 0; turn++) {
+        await new Promise(resolve => setImmediate(resolve));
+      }
+      return pairings().count();
+    };
+    /** The services a restart builds again: nothing they held in memory is left. */
+    const restart = () => {
+      const sessions = ds.getRepository(Session);
+      const config = { get: (key: string) => (key === 'sendPacing' ? pacingConfig : undefined) } as ConfigService;
+      pacing = new SendPacingService(messages, sessions, config);
+      sender = new MessageSendService(
+        messages,
+        { findOne: (id: string) => sessions.findOneByOrFail({ id }) } as never,
+        engines,
+        hooks,
+        {} as never,
+        pacing,
+        config,
+      );
+    };
+
+    beforeEach(() => {
+      pacingConfig.warmupSchedule = [100];
+      pacingConfig.coldSchedule = [1];
+      let sent = 0;
+      engine.sendTextMessage.mockImplementation(() =>
+        Promise.resolve({ id: `resolved-${++sent}`, timestamp: Date.now() / 1000, resolvedChatId: RESOLVED }),
+      );
+    });
+
+    it('keeps the written number a known contact after a restart', async () => {
+      await sendTo(WROTE);
+      expect(await stored()).toBe(1);
+      expect(await messages.findOneByOrFail({ waMessageId: 'resolved-1' })).toMatchObject({ chatId: RESOLVED });
+
+      restart();
+
+      await expect(sendTo(WROTE)).resolves.toMatchObject({ messageId: 'resolved-2' });
+    });
+
+    it('charges the written number as a new contact after a restart that finds no pairing stored', async () => {
+      await sendTo(WROTE);
+      expect(await stored()).toBe(1);
+      await pairings().clear();
+
+      restart();
+
+      await expect(sendTo(WROTE)).rejects.toMatchObject({ response: { code: SEND_PACING_LIMITED } });
+    });
+
+    it('stores the send as sent while the pairing waits to be written', async () => {
+      const held = deferred();
+      jest
+        .spyOn(pacing as unknown as { upsertSpelling: () => Promise<void> }, 'upsertSpelling')
+        .mockImplementation(() => held.promise);
+
+      const pending = sendTo(WROTE);
+
+      try {
+        expect(await settles(pending)).toBe(true);
+        expect(await messages.findOneByOrFail({ waMessageId: 'resolved-1' })).toMatchObject({
+          chatId: RESOLVED,
+          status: MessageStatus.SENT,
+        });
+        expect(await pairings().count()).toBe(0);
+      } finally {
+        held.resolve();
+        await pending.catch(() => undefined);
+      }
+    });
   });
 });
